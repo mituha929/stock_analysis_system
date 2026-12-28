@@ -9,10 +9,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from scripts.collect_market_history import chip_jobs, daily_jobs, financial_jobs
+from scripts.market_data_calendar import official_calendar, parse_open_calendar
+from scripts.market_data_openapi import open_data_plan
 from scripts.market_data_store import MarketDataStore, sqlite_schema
 from scripts.market_data_workflow import (
     WORKFLOW_DDL, backfill_page, checkpoints, fetch_report, run_jobs, schedule_plan, scheduled_page,
-    source_id, workflow_lock,
+    source_id, trading_days, workflow_lock,
 )
 from scripts.stage_market_data import load_report
 
@@ -68,6 +70,73 @@ class MarketDataWorkflowTests(unittest.TestCase):
         self.assertIn("2026-Q3", periods("2026-12-01"))
         self.assertEqual(periods("2026-12-02"), set())
         self.assertTrue({"2026-Q4", "2027-Q1"} <= periods("2027-04-01"))
+
+    def test_open_data_plan_keeps_all_dated_twse_chips_and_latest_openapi_reports(self):
+        plan = [(job, False) for job in chip_jobs("2026-11-12", include_board=True)]
+        plan += [(job, True) for job in chip_jobs("2026-11-11", include_board=True)]
+        selected = open_data_plan(plan)
+        self.assertEqual({(job.market, job.dataset, job.period, job.segment) for job, _ in selected}, {
+            ("TWSE", "institutional_stock", "2026-11-11", ""),
+            ("TWSE", "institutional_stock", "2026-11-12", ""),
+            ("TWSE", "institutional_market", "2026-11-11", ""),
+            ("TWSE", "institutional_market", "2026-11-12", ""),
+            ("TWSE", "margin", "2026-11-11", ""),
+            ("TWSE", "margin", "2026-11-12", ""),
+            ("TWSE", "margin_market", "2026-11-11", ""),
+            ("TWSE", "margin_market", "2026-11-12", ""),
+            ("TPEx", "institutional_stock", "2026-11-12", ""),
+            ("TPEx", "institutional_market", "2026-11-12", "stocks"),
+            ("TPEx", "margin", "2026-11-12", ""),
+            ("TPEx", "margin_market", "2026-11-12", ""),
+            ("TPEx", "margin_market", "2026-11-11", "amount"),
+            ("TPEx", "margin_market", "2026-11-12", "amount"),
+        })
+        self.assertEqual(
+            [(job, refresh) for job, refresh in selected if job.market == "TWSE"],
+            [(job, refresh) for job, refresh in plan if job.market == "TWSE"],
+        )
+
+    def test_twse_market_institutional_requires_all_official_rows(self):
+        job = next(job for job in daily_jobs("2026-11-12")
+                   if job.market == "TWSE" and job.dataset == "institutional_market")
+        labels = ["自營商(自行買賣)", "自營商(避險)", "投信", "外資及陸資(不含外資自營商)", "外資自營商", "合計"]
+
+        def run(labels):
+            raw = json.dumps({"stat": "OK", "date": "20261112",
+                              "fields": ["單位名稱", "買進金額", "賣出金額", "買賣差額"],
+                              "data": [[label, "100", "20", "80"] for label in labels]}).encode()
+            reader = Mock(folder=Path("."), **{"read.return_value": ({
+                "http_status": 200, "source_url": job.url, "parameters": job.parameters,
+                "sha256": hashlib.sha256(raw).hexdigest(), "cache_key": "fixture",
+                "fetched_at": "2026-11-12T20:00:00+08:00",
+            }, raw)})
+            result, = run_jobs(self.store, reader, [job], live=True, approved=[source_id(job)],
+                               accept_partial=True)["results"]
+            return result
+
+        missing = run(labels[:-1])
+        self.assertEqual((missing["status"], missing["error"]), ("pending", "coverage_missing: 1 expected rows"))
+        complete = run(labels)
+        self.assertEqual((complete["status"], complete["coverage_verified"]), ("promoted", True))
+        self.assertTrue(checkpoints(self.store)[job.key][3])
+
+    def test_annual_calendar_checks_year_and_honors_explicit_open_day(self):
+        row = {"Date": "1160101", "Name": "中華民國開國紀念日", "Description": "依規定放假1日。"}
+        self.assertEqual(parse_open_calendar([row])["year"], 2027)
+        with self.assertRaises(ValueError):
+            parse_open_calendar([row, row | {"Date": "1151225"}])
+        calendar = {"range_start": "2026-12-28", "range_end": "2027-01-02",
+                    "closed_dates": ["2027-01-01"], "missing_years": [2027],
+                    "records": [{"date": "2027-01-02", "is_closed": False}]}
+        self.assertEqual(trading_days(calendar, datetime(2027, 1, 2).date(), 2),
+                         ["2027-01-02", "2026-12-31"])
+        with TemporaryDirectory() as folder:
+            cache = Path(folder) / "annual.json"
+            cache.write_text(json.dumps({"years": {"2027": parse_open_calendar([row])}}), encoding="utf-8")
+            restored = official_calendar(datetime(2027, 1, 4).date(), {},
+                                         cache_path=cache, snapshot_path=Path(folder) / "absent.json")
+        self.assertNotIn(2027, restored["missing_years"])
+        self.assertIn("2027-01-01", restored["closed_dates"])
 
     def test_financial_partial_report_is_saved_without_claiming_coverage(self):
         job = next(financial_jobs("2026-Q3"))

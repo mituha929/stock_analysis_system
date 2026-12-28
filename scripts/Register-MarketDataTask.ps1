@@ -1,23 +1,32 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [Parameter(Mandatory = $true)][string]$ApprovedSources,
-    [Parameter(Mandatory = $true)][string]$Coverage,
+    [string]$ApprovedSources,
+    [string]$Coverage,
     [Parameter(Mandatory = $true)][string]$Calendar,
     [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9_]+$')][string]$Database,
     [ValidateRange(1, 300)][int]$Interval = 1,
+    [switch]$OpenData,
     [switch]$Install
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$pythonPath = (Resolve-Path -LiteralPath (Join-Path $projectRoot '.venv\Scripts\python.exe')).Path
-$sourcesPath = (Resolve-Path -LiteralPath $ApprovedSources).Path
-$coveragePath = (Resolve-Path -LiteralPath $Coverage).Path
+$powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$runner = Join-Path $PSScriptRoot 'Invoke-MarketDataTask.ps1'
 $calendarPath = (Resolve-Path -LiteralPath $Calendar).Path
 $taskName = 'Capital Market Data Reports'
-$arguments = '-B -X utf8 -m scripts.run_market_data scheduled --run --live --apply-mysql --confirm-database {0} --approved-sources "{1}" --coverage "{2}" --calendar "{3}" --interval {4} --limit 50' -f @(
-    $Database, $sourcesPath, $coveragePath, $calendarPath, $Interval
+$arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -Database {1} -Calendar "{2}" -Interval {3}' -f @(
+    $runner, $Database, $calendarPath, $Interval
 )
+if ($OpenData) {
+    $arguments += ' -OpenData'
+} elseif (-not $ApprovedSources -or -not $Coverage) {
+    throw 'Supply -OpenData or both -ApprovedSources and -Coverage.'
+} else {
+    $sourcesPath = (Resolve-Path -LiteralPath $ApprovedSources).Path
+    $coveragePath = (Resolve-Path -LiteralPath $Coverage).Path
+    $arguments += ' -ApprovedSources "{0}" -Coverage "{1}"' -f $sourcesPath, $coveragePath
+}
 $times = foreach ($hour in @(9, 18, 20, 21, 22)) {
     foreach ($minute in @(0, 5, 10)) { '{0:D2}:{1:D2}' -f $hour, $minute }
 }
@@ -25,7 +34,7 @@ $times = foreach ($hour in @(9, 18, 20, 21, 22)) {
 if (-not $Install) {
     [pscustomobject]@{
         TaskName = $taskName
-        Execute = $pythonPath
+        Execute = $powershell
         Arguments = $arguments
         WorkingDirectory = $projectRoot
         TriggerTimesTaipei = $times
@@ -40,7 +49,7 @@ if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
     throw "Scheduled task already exists: $taskName"
 }
 if ($PSCmdlet.ShouldProcess($taskName, 'Register scheduled task')) {
-    $action = New-ScheduledTaskAction -Execute $pythonPath -Argument $arguments -WorkingDirectory $projectRoot
+    $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $projectRoot
     $triggers = foreach ($time in $times) {
         New-ScheduledTaskTrigger -Daily -At ([datetime]::ParseExact($time, 'HH:mm', [Globalization.CultureInfo]::InvariantCulture))
     }

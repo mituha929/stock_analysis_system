@@ -308,6 +308,7 @@ class DailyBackfillRunLog(BaseModel):
     completed_jobs: int = 0
     insufficient_jobs: int = 0
     failed_jobs: int = 0
+    counter_scope: str = "legacy_cumulative"
     message: str | None = None
     error_message: str | None = None
 

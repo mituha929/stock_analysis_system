@@ -17,6 +17,7 @@ import threading
 import time
 
 from app.services.capital_dll_quote_service import CapitalApiError
+from app.services.backfill_control_storage import update_progress
 from app.services.capital_history_connection import CapitalHistoryConnectionError, CapitalHistoryError
 from app.services.candle_validation import CandleDataError
 from app.services.history_exclusions import allowed_history_ranges
@@ -180,7 +181,7 @@ class CapitalWorkerService:
     def _publish(self, force=False):
         if self.control is not None and (force or time.monotonic()-self._last_publish >= 2):
             try:
-                self.control.update(native_worker=self.worker_snapshot())
+                update_progress(self.control, native_worker=self.worker_snapshot())
             except Exception:
                 logger.warning('無法保存群益背景程序遙測；原資料斷點不受影響')
             self._last_publish = time.monotonic()

@@ -14,6 +14,7 @@ from scripts.collect_market_history import (
     inspect, margin_balance, number, revenue_jobs, save_json,
 )
 from scripts.market_data_quality import MARKET_NET_TOLERANCE_TWD, market_net_difference
+from scripts.market_data_openapi import ENDPOINTS, is_open_data_job, normalize_open_data
 
 TEST_OUTPUT = DEFAULT_OUTPUT.parent
 STAGING_DIR = TEST_OUTPUT / "market_data_p1"
@@ -84,8 +85,12 @@ def verify_report(reader, job, source, raw):
         or hashlib.sha256(raw).hexdigest() != source.get("sha256")
     ):
         raise ValueError("source_identity_or_hash_mismatch")
-    parsed = (verify_tpex_margin_amount(reader, job, source, raw)
-              if job.dataset == "margin_market" and job.segment == "amount" else inspect(job, source, raw))
+    if is_open_data_job(job):
+        parsed = normalize_open_data(job, source, raw)
+    elif job.dataset == "margin_market" and job.segment == "amount":
+        parsed = verify_tpex_margin_amount(reader, job, source, raw)
+    else:
+        parsed = inspect(job, source, raw)
     if parsed["status"] != "verified":
         raise ValueError(parsed.get("reason") or "source_not_verified")
     raw_path = reader.folder / "raw" / f"{source['cache_key']}.bin"
@@ -136,6 +141,7 @@ def record_key(record):
 
 
 def validated_rows(report):
+    from scripts.market_data_financial import balance_totals
     identifiers = set()
     for record in report["records"]:
         identifier = record_key(record)
@@ -158,7 +164,7 @@ def validated_rows(report):
             if any(Decimal(value) < 0 for value in values.values() if value is not None):
                 raise ValueError(f"negative_margin_balance: {identifier}")
         elif report["dataset"] == "balance":
-            assets, liabilities, equity = (values.get(key) for key in ("資產總計", "負債總計", "權益總計"))
+            assets, liabilities, equity = balance_totals(values)
             if None not in (assets, liabilities, equity) and abs(
                 Decimal(assets) - Decimal(liabilities) - Decimal(equity)
             ) > 2:
@@ -172,7 +178,7 @@ def stage_report(connection, job, report, raw_path):
         raise ValueError("empty_staging_batch")
     digest = report["source"]["sha256"]
     metadata = {key: report[key] for key in (
-        "source", "units", "source_fields", "period_provenance", "value_basis", "latest_quarter_partial",
+        "source", "units", "source_fields", "period_provenance", "value_basis", "latest_quarter_partial", "industry_schema",
     ) if key in report}
     metadata["published_at"] = None
     metadata["revision"] = None

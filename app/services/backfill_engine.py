@@ -11,11 +11,14 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from app.services.backfill_control import BackfillControl
+from app.services.backfill_control_storage import progress_snapshot, update_progress
 from app.services.backfill_policy import completed_end, history_window, refresh_start, complete_aggregate
 from app.services.daily_candle_aggregation import (
     DailyAggregatePause, aggregate_daily, daily_aggregate_end, normalized_daily,
 )
+from app.services.daily_source_reuse import missing_trading_ranges
 from app.services.backfill_targets import refresh_plan_targets, prioritize_day
+from app.services.backfill_run_progress import KEYS
 from app.services.trading_suspensions import load_suspensions
 from app.services.capital_history_connection import is_history_connection_error
 from app.services.candle_validation import find_candle_data_error, validate_candle_volumes, DATA_FAILURE_LIMIT
@@ -58,6 +61,8 @@ class BackfillRunner:
         self.admitted = set()
         self.queued_jobs = 0
         self.user_resume = False
+        self.run_statistics = {}
+        self.active_run_id = None
         self.memory_guard = BackfillMemoryGuard(self.control, getattr(capital,"cache",None),
                                                 provider=lambda: current_process_memory())
         self.memory_stage = "worker_start"
@@ -98,14 +103,35 @@ class BackfillRunner:
             self.suspensions = load_suspensions()
             self.suspension_day = session
             self.control.update(suspensions=self.suspensions.status)
-        # Preserve same-day committed checkpoints on resume. On a later day,
-        # re-read actual data, keeping all unfinished history as audit records.
+        # A saved plan owns its range across midnight, weekends and restarts.
+        # Only a newly requested daily/requery plan may select a newer end.
         derived = bool(plan.get("aggregate_from_day"))
-        end = daily_aggregate_end(plan.get("as_of_date")) if derived else completed_end(plan["interval"],plan.get("as_of_date"))
+        end = plan.get("end_date")
+        had_saved_end = end is not None
+        if isinstance(end, str):
+            end = date.fromisoformat(end)
+        if end is None:
+            end = daily_aggregate_end(plan.get("as_of_date")) if derived else completed_end(plan["interval"],plan.get("as_of_date"))
         version = 4 if derived else 3
-        if (plan.get("planner_version") == version and (plan.get("planned_on") == today.isoformat() or plan.get("fixed_range"))
-                and plan.get("end_date") == end):
-            self.control.update(group_plan=plan.get("summary"),current_market=plan["market_no"],current_interval=plan["interval"])
+        already_planned = bool(plan.get("planned_on"))
+        consumed_force = bool(plan.get("force")) or "fresh_daily" in plan or "force_completed_refresh" in plan
+        if already_planned:
+            # Consume legacy persisted force flags too: they were one-time
+            # requests, not authority to reopen completed jobs on resume.
+            if "force" in plan:
+                plan["force"] = False
+            plan.pop("fresh_daily", None)
+            plan.pop("force_completed_refresh", None)
+        if already_planned and plan.get("planner_version") == version:
+            plan["end_date"] = end
+            summary = plan.get("summary")
+            if isinstance(summary, dict):
+                summary = {key: value for key, value in summary.items() if key != "fresh_job_ids"}
+            progress = dict(group_plan=summary, current_market=plan["market_no"], current_interval=plan["interval"])
+            if consumed_force or not had_saved_end:
+                self.control.update(plans=self.plans, **progress)
+            else:
+                update_progress(self.control, **progress)
             return
         self.publish(stage="planning_group",current_symbol=None,current_market=plan["market_no"],current_interval=plan["interval"])
         summary = self.repository.plan_batch(plan["market_no"],plan["interval"],end,plan["target_bars"],
@@ -116,14 +142,17 @@ class BackfillRunner:
             **({"aggregate_from_day":True} if derived else {}),
             **({"fresh_daily":True} if plan.get("fresh_daily") else {}),
             **({"force_completed_refresh":True} if plan.get("force_completed_refresh") else {}))
-        plan.update(start_date=summary["start_date"],end_date=end,planned_on=today.isoformat(),planner_version=version,planned_jobs=summary["queued_jobs"],summary=summary)
+        summary = dict(summary)
         if "fresh_job_ids" in summary:
-            plan["allowed_ids"] = summary["fresh_job_ids"]
+            plan["allowed_ids"] = summary.pop("fresh_job_ids")
+        plan.update(start_date=summary["start_date"],end_date=end,planned_on=today.isoformat(),planner_version=version,planned_jobs=summary["queued_jobs"],summary=summary)
         self.queued_jobs = sum(int(p.get("planned_jobs",0)) for p in self.plans)
         # Force is a one-time command, not permission to erase checkpoints
         # again after a crash or at the next retry.
         plan["force"] = False
         plan.pop("fresh_daily", None)
+        plan.pop("force_completed_refresh", None)
+        self.refresh_run_queues()
         self.control.update(plans=self.plans,group_plan=summary,queued_jobs=self.queued_jobs,
                             current_market=plan["market_no"],current_interval=plan["interval"])
         logger.info("族群批次規劃 %s/%s：%s",plan["market_no"],plan["interval"],summary)
@@ -132,6 +161,7 @@ class BackfillRunner:
         # Even a same-day saved plan may contain prelisting waits or terminal
         # bonds. Reconcile BEFORE claim/backoff, not only after getting a job.
         self.history_listing_policy(plan['candle_table'], plan['market_no'], '')
+        self.active_run_id = str(plan["run_id"]) if plan.get("counter_version") == 2 and plan.get("run_id") else None
         scoped = dict(plan,queue_phase=phase,ignore_backoff=self.user_resume)
         while self.max_jobs is None or self.result["processed"] < self.max_jobs:
             if plan.get("batch_v2") and self.max_jobs is not None and len(self.admitted) >= self.max_jobs:
@@ -139,22 +169,44 @@ class BackfillRunner:
                 scoped["allowed_ids"] = [job_id for table,job_id in self.admitted if table==plan["job_table"]]
             if phase != "latest" and self.recovery_windows >= self.recovery_budget:
                 break
-            if self.control.snapshot().get("pause_requested"):
+            if progress_snapshot(self.control).get("pause_requested"):
                 return self.pause("manual","已在查詢區間邊界安全暫停")
             if self.stage_check("before_claim"):
                 return self.pause("memory",f"程序記憶體達 {self.stop_mb} MB 保護門檻")
             job = self.repository.claim_incremental_job(scoped,self.owner)
             if job is None: break
+            if (plan.get("run_id") and plan.get("refresh_bars") is not None
+                    and (plan["interval"] == "day" or plan.get("aggregate_from_day"))
+                    and getattr(type(self.repository), "load_daily_source", None) is not None):
+                job["daily_source_run_id"] = plan["run_id"]
             self.admitted.add((job["job_table"],job["id"]))
             stopped = self.run_job(job)
             if stopped is not None: return stopped
         return None
 
+    def refresh_run_queues(self):
+        if self.run_statistics:
+            for run_id, stats in self.run_statistics.items():
+                matching = [p for p in self.plans if str(p.get("run_id")) == run_id and p.get("counter_version") == 2]
+                if matching:
+                    stats["queued_jobs"] = sum(int(p.get("planned_jobs") or 0) for p in matching)
+
     def publish(self, **values):
+        self.refresh_run_queues()
         values.setdefault("queued_jobs",self.queued_jobs)
-        self.control.update(**{**self.result, **values})
+        update_progress(self.control, **{**self.result, **values})
         if self.progress is not None:
             self.progress(dict(self.result, **values))
+
+    def record_result(self, status=None):
+        self.result["processed"] += 1
+        if status is not None:
+            self.result[status] += 1
+        if self.active_run_id is not None:
+            stats = self.run_statistics[self.active_run_id]
+            stats["processed"] += 1
+            if status is not None:
+                stats[status] += 1
 
     def pause(self, kind, reason, job=None):
         if job is not None:
@@ -186,7 +238,7 @@ class BackfillRunner:
         """Explicit phases let ALL normal intervals precede any slow recovery."""
         if 'latest' in phases:
             for plan in plans:
-                if self.control.snapshot().get("pause_requested"):
+                if progress_snapshot(self.control).get("pause_requested"):
                     return self.pause("manual","已保存目前區間；停止準備後續族群")
                 if self.stage_check("before_group_planning"):
                     return self.pause("memory",f"程序記憶體達 {self.stop_mb} MB 保護門檻")
@@ -234,11 +286,27 @@ class BackfillRunner:
                     and json.dumps(prioritize_day(previous.get("plans") or [],key=lambda plan:plan["interval"]),sort_keys=True,default=str) == json.dumps(plans,sort_keys=True,default=str)):
                 for key in ("processed","completed","insufficient_history","failed"):
                     self.result[key] = int(previous.get(key,0))
-            refresh_plan_targets(plans)
+            # Already planned groups retain their goals and committed cursors.
+            # Config migration must not invalidate a saved group's planning stamp.
+            refresh_plan_targets([plan for plan in plans if not plan.get("planned_on")])
+            modern = {str(p["run_id"]) for p in plans if p.get("counter_version") == 2 and p.get("run_id")}
+            if modern:
+                self.run_statistics = {str(k):dict(v) for k,v in (previous.get("run_statistics") or {}).items()}
+                for run_id in modern:
+                    self.run_statistics.setdefault(run_id, dict.fromkeys(KEYS, 0))
+                    self.run_statistics[run_id]["queued_jobs"] = sum(
+                        int(p.get("planned_jobs") or 0) for p in plans
+                        if str(p.get("run_id")) == run_id and p.get("counter_version") == 2)
+                self.result.update({key:sum(int(self.run_statistics[r].get(key,0)) for r in modern) for key in KEYS})
+                self.result["run_statistics"] = self.run_statistics
             if getattr(type(self.repository), "ensure_data_failure_storage", None) is not None:
                 self.repository.ensure_data_failure_storage()
             if getattr(type(self.repository), 'ensure_empty_review_storage', None) is not None:
                 self.repository.ensure_empty_review_storage()
+            if (any(p.get("run_id") and p.get("refresh_bars") is not None
+                    and (p["interval"] == "day" or p.get("aggregate_from_day")) for p in plans)
+                    and getattr(type(self.repository), "ensure_daily_source_reuse", None) is not None):
+                self.repository.ensure_daily_source_reuse()
             if getattr(type(self.repository), 'refresh_lifecycle', None) is not None:
                 self.repository.refresh_lifecycle()
             self.control.update(source=self.source,state="running",plans=plans,target_bars=target_bars,
@@ -267,7 +335,7 @@ class BackfillRunner:
                     # A scheduled priority round must hand control back as
                     # soon as its latest pass finishes. Both its own slow
                     # jobs and the displaced scope remain durable for retry.
-                    priority = self.control.snapshot().get("scheduled_daily_priority") or {}
+                    priority = progress_snapshot(self.control).get("scheduled_daily_priority") or {}
                     if priority.get("phase") != "running":
                         stopped = self.run_plan_passes(plans, ('catchup','history'))
                         if stopped is not None: return stopped
@@ -331,7 +399,7 @@ class BackfillRunner:
                 return self.pause("database",str(error))
 
     def fetch_daily_aggregate_window(self, job, first, last):
-        """Refresh the ENTIRE period range, never just the day-refresh tail.
+        """Resolve the entire period from same-run day bars and missing source ranges.
 
         Each native daily response is committed before its pin is released.
         Aggregate OHLCV/cursor are committed separately only after all source
@@ -346,38 +414,47 @@ class BackfillRunner:
         while cursor <= last:
             if blocked_reason(job.get('listing_policy')):
                 raise DailyAggregatePause('lifecycle', '商品已到期或終止交易，停止新的來源查詢；已保存行情保留')
-            if self.control.snapshot().get("pause_requested"):
+            if progress_snapshot(self.control).get("pause_requested"):
                 raise DailyAggregatePause("manual", "來源日 K 已保存；週／月區間尚未提交，保留原斷點")
             if self.stage_check("before_daily_aggregate_source"):
                 raise DailyAggregatePause("memory", "記憶體保護；週／月區間保留原斷點")
             end = min(last, cursor + timedelta(days=maximum - 1))
-            self.publish(stage="requesting_daily_source",source_interval="day",
-                         source_window_start=cursor,source_window_end=end)
             bounds = query_trading_bounds('day', cursor, end)
-            if bounds is None:
-                cursor = end + timedelta(days=1)
-                continue
-            rows = self.capital.fetch_historical_candles(job["symbol"],"day",*bounds,cache_result=False)
-            committed = False
-            try:
-                stop_after_save = self.stage_check("after_daily_source_before_write")
-                rows = normalized_daily(rows, cursor, end)
-                self.repository.commit_daily_source(job, rows)
-                committed = True
-                daily.extend(rows)
-            finally:
-                rows.clear()
-                if getattr(type(self.capital), "history_checkpoint", None) is not None:
-                    self.capital.history_checkpoint(committed)
-            self.windows += 1
-            self.publish(stage="daily_source_saved",windows=self.windows)
-            if stop_after_save or self.stage_check("after_daily_source_release"):
-                raise DailyAggregatePause("memory", "來源日 K 已保存；週／月彙整尚未提交，保留原斷點")
+            if bounds is not None:
+                reused = []
+                if job.get("daily_source_run_id"):
+                    reused = normalized_daily(self.repository.load_daily_source(job, *bounds), *bounds)
+                daily.extend(reused)
+                ranges = missing_trading_ranges(*bounds, {row.timestamp.date() for row in reused}) if reused else (bounds,)
+                for source_first, source_last in ranges:
+                    if progress_snapshot(self.control).get("pause_requested"):
+                        raise DailyAggregatePause("manual", "來源日 K 已保存；週／月區間尚未提交，保留原斷點")
+                    self.fetch_missing_daily_source(job, source_first, source_last, daily)
             cursor = end + timedelta(days=1)
-        if self.control.snapshot().get("pause_requested"):
+        if progress_snapshot(self.control).get("pause_requested"):
             raise DailyAggregatePause("manual", "來源日 K 已保存；週／月彙整尚未提交，保留原斷點")
         self.publish(stage="aggregating_daily_source")
         return aggregate_daily(daily, job["interval_code"], first, last)
+
+    def fetch_missing_daily_source(self, job, first, last, daily):
+        self.publish(stage="requesting_daily_source", source_interval="day",
+                     source_window_start=first, source_window_end=last)
+        rows = self.capital.fetch_historical_candles(job["symbol"], "day", first, last, cache_result=False)
+        committed = False
+        try:
+            stop_after_save = self.stage_check("after_daily_source_before_write")
+            rows = normalized_daily(rows, first, last)
+            self.repository.commit_daily_source(job, rows)
+            committed = True
+            daily.extend(rows)
+        finally:
+            rows.clear()
+            if getattr(type(self.capital), "history_checkpoint", None) is not None:
+                self.capital.history_checkpoint(committed)
+        self.windows += 1
+        self.publish(stage="daily_source_saved", windows=self.windows)
+        if stop_after_save or self.stage_check("after_daily_source_release"):
+            raise DailyAggregatePause("memory", "來源日 K 已保存；週／月彙整尚未提交，保留原斷點")
 
     def run_job(self, job):
         begin = time.monotonic()
@@ -396,7 +473,7 @@ class BackfillRunner:
                 and policy['history_start'] > job['end_date'] else None)
             if stop_reason:
                 self.repository.stop_lifecycle_job(job, stop_reason)
-                self.result['processed'] += 1
+                self.record_result()
                 self.publish(stage='lifecycle_stopped', lifecycle_reason=stop_reason, listing_policy=policy,
                              current_symbol=job['symbol'], current_market=job['market_no'], current_interval=job['interval_code'])
                 return None
@@ -413,7 +490,7 @@ class BackfillRunner:
                 stop_reason = blocked_reason(policy)
                 if stop_reason:
                     self.repository.stop_lifecycle_job(job, stop_reason)
-                    self.result['processed'] += 1
+                    self.record_result()
                     self.publish(stage='lifecycle_stopped', lifecycle_reason=stop_reason)
                     return None
                 if backward and count >= job["target_bars"]:
@@ -423,7 +500,7 @@ class BackfillRunner:
                     self.repository.defer_batch_job(job,"達本輪區間查詢上限，保留斷點等待慢速補齊",self.retry_seconds)
                     self.publish(stage="deferred",checkpoint=cursor)
                     return None
-                if self.control.snapshot().get("pause_requested"):
+                if progress_snapshot(self.control).get("pause_requested"):
                     return self.pause("manual","已保存當前查詢區間進度",job)
                 if self.stage_check("before_request"):
                     return self.pause("memory",f"程序記憶體達 {self.stop_mb} MB 保護門檻",job)
@@ -575,8 +652,7 @@ class BackfillRunner:
                 if not job["listing_boundary_reached"] and self.repository.batch_latest_finished(job,count):
                     return None
             status = self.repository.finish_incremental_job(job,count,exhausted or (backward and count<job["target_bars"]))
-            self.result["processed"] += 1
-            self.result[status] += 1
+            self.record_result(status)
             if self.on_job:
                 self.on_job(job,status,count,time.monotonic()-begin)
             self.publish(stage="job_completed",stored_bars=count,listing_policy=policy,
@@ -610,8 +686,7 @@ class BackfillRunner:
                 if not failure["failed"]:
                     self.control.update(next_retry_at=failure["retry_at"])
                     return self.pause("data",failure["reason"])
-                self.result["processed"] += 1
-                self.result["failed"] += 1
+                self.record_result("failed")
                 self.publish(stage="data_failed",last_error=failure["reason"],next_retry_at=None)
                 return None
             if isinstance(error,MySQLRepositoryError):
@@ -619,7 +694,6 @@ class BackfillRunner:
             if is_history_connection_error(error):
                 return self.pause("connection",str(error),job)
             self.repository.fail_incremental_job(job,str(error))
-            self.result["processed"] += 1
-            self.result["failed"] += 1
+            self.record_result("failed")
             self.publish(stage="job_failed",last_error=str(error))
         return None

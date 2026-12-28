@@ -14,6 +14,7 @@ from app.services.daily_candle_aggregation import (
     aggregate_daily, aggregate_source, daily_aggregate_end, normalized_daily,
     COMPLETE_SOURCE, PARTIAL_SOURCE, MAX_VOLUME, TAIPEI,
 )
+from app.services.daily_source_reuse import _reusable_dates, missing_trading_ranges
 from app.services.incremental_candle_repository import MySQLCandleRepository
 from app.services.mysql_instrument_repository import MySQLRepositoryError
 from app.services.taiwan_trading_calendar import trading_day_status
@@ -37,6 +38,18 @@ def daily_rows(first, last):
 
 
 class AggregationPolicyTests(unittest.TestCase):
+    def test_reuse_preserves_exact_prices_and_leaves_bad_input_unconfirmed(self):
+        exact = bar(TODAY, price=10.123456, volume=2**53+1)
+        rounded = exact.model_copy(update={"open": 10.1234567})
+        self.assertEqual(_reusable_dates([exact]), [TODAY])
+        self.assertEqual(_reusable_dates([rounded]), [])
+        self.assertEqual(_reusable_dates([exact, exact.model_copy(update={"volume": 200})]), [])
+
+    def test_missing_sessions_can_cross_weekends_but_not_covered_dates(self):
+        first, last = date(2026,12,10), date(2026,12,16)
+        self.assertEqual(list(missing_trading_ranges(first,last,{date(2026,12,14)})),
+                         [(date(2026,12,10),date(2026,12,11)),(date(2026,12,15),last)])
+
     def test_weekly_ohlcv_includes_current_week_and_keeps_period_start_key(self):
         first, second = bar(date(2026,10,19)), bar(TODAY, price=15, volume=200)
         result = aggregate_daily([second, first, first], "week", date(2026,10,19), TODAY)
@@ -154,7 +167,7 @@ class Vendor:
 
 @patch.object(BackfillRunner,"memory_check",return_value=False)
 class AggregateWorkerTests(unittest.TestCase):
-    def execute(self, interval="week", target=5, *, repo=None, vendor=None, control=None):
+    def execute(self, interval="week", target=5, *, repo=None, vendor=None, control=None, run_id=None):
         item = batch_job(interval=interval,start=date(2020,1,1),end=TODAY,mode="day_aggregate",
                          target_bars=target,next_date=TODAY,received_count=0)
         events = []
@@ -164,12 +177,81 @@ class AggregateWorkerTests(unittest.TestCase):
         item = repo.items[0]
         scope = dict(plan(item),batch_v2=True,planned_on=date.today().isoformat(),planner_version=4,
                      as_of_date=TODAY,instrument_table="instruments",aggregate_from_day=True,
-                     target_bars=560 if interval=="week" else 100,refresh_bars=item["target_bars"])
+                     target_bars=560 if interval=="week" else 100,refresh_bars=item["target_bars"],run_id=run_id)
         runner = BackfillRunner(vendor,repo,control)
         runner.suspensions = SuspensionCalendar(); runner.suspension_day = date.today()
         with patch("app.services.backfill_engine.daily_aggregate_end",return_value=TODAY):
             result = runner.run([scope])
         return result,repo,vendor,control
+
+    def test_week_and_month_reuse_same_batch_and_match_full_source_ohlcv(self,_memory):
+        records = [bar(row.timestamp.date(),price=10+index/100,volume=9007199254740993+index)
+                   for index,row in enumerate(daily_rows(date(2026,9,1),TODAY))]
+        week = batch_job(interval="week",end=TODAY,mode="day_aggregate",target_bars=5,next_date=TODAY,received_count=0)
+        month = batch_job(interval="month",end=TODAY,mode="day_aggregate",target_bars=2,next_date=TODAY,received_count=0)
+        initial = refresh_start("day",TODAY,10)
+        evidence = {row.timestamp.date(): row for row in records if row.timestamp.date() >= initial}
+
+        class ReuseFake(AggregateFake):
+            def load_daily_source(self, job, first, last):
+                self.assert_batch(job)
+                return [row for day,row in evidence.items() if first <= day <= last]
+
+            def commit_daily_source(self, job, candles):
+                self.assert_batch(job)
+                super().commit_daily_source(job,candles)
+                evidence.update({row.timestamp.date():row for row in candles})
+
+            @staticmethod
+            def assert_batch(job):
+                assert job["daily_source_run_id"] == 148
+
+        for interval,goal,item in (("week",5,week),("month",2,month)):
+            repo = ReuseFake([item],[])
+            vendor = Vendor(records,repo.events)
+            confirmed = set(evidence)
+            result,repo,vendor,_control = self.execute(interval,goal,repo=repo,vendor=vendor,run_id=148)
+            first = refresh_start(interval,TODAY,goal)
+            expected = aggregate_daily(records,interval,first,TODAY)
+            self.assertEqual(result["completed"],1)
+            self.assertEqual(list(repo.aggregates.values()),expected)
+            queried = {row.timestamp.date() for row in records if any(a <= row.timestamp.date() <= b for a,b in vendor.calls)}
+            self.assertEqual(queried,{row.timestamp.date() for row in records
+                                      if first <= row.timestamp.date() <= TODAY and row.timestamp.date() not in confirmed})
+            self.assertEqual(len(vendor.calls),1)
+
+    @patch.dict(os.environ,{"CAPITAL_KLINE_MAX_DAYS_DAY":"1"})
+    def test_resume_reuses_committed_day_without_committing_half_a_week(self,_memory):
+        first = date(2026,10,19)
+        rows = [bar(first),bar(TODAY,price=15,volume=7)]
+        evidence = {}
+
+        class ReuseFake(AggregateFake):
+            def load_daily_source(self, job, first, last):
+                return [bar for day,bar in evidence.items() if first <= day <= last]
+
+            def commit_daily_source(self, job, candles):
+                super().commit_daily_source(job,candles)
+                evidence.update({bar.timestamp.date():bar for bar in candles})
+
+        item = batch_job(interval="week",mode="day_aggregate",end=TODAY,next_date=TODAY,target_bars=1,received_count=0)
+        control = FakeControl()
+        repo = ReuseFake([item],[])
+        vendor = Vendor(rows,repo.events)
+        vendor.on_fetch = lambda _:control.pause(True)
+        result,repo,vendor,_ = self.execute(target=1,repo=repo,vendor=vendor,control=control,run_id=148)
+        self.assertEqual(result["pause_kind"],"manual")
+        self.assertEqual(vendor.calls,[(first,first)])
+        self.assertEqual(repo.aggregates,{})
+        self.assertEqual(item["next_date"],TODAY)
+
+        control.pause(False)
+        reopened = ReuseFake([item],[])
+        vendor = Vendor(rows,reopened.events)
+        result,reopened,vendor,_ = self.execute(target=1,repo=reopened,vendor=vendor,control=control,run_id=148)
+        self.assertEqual(result["completed"],1)
+        self.assertEqual(vendor.calls,[(TODAY,TODAY)])
+        self.assertEqual(list(reopened.aggregates.values()),aggregate_daily(rows,"week",first,TODAY))
 
     def test_weekly_current_period_overwrites_from_fresh_daily_not_native_weekly(self,_memory):
         result,repo,vendor,_control = self.execute()

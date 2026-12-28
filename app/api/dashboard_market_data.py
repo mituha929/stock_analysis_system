@@ -1,35 +1,17 @@
-"""Same-origin loopback access to dashboard reports and index candles."""
-from contextlib import closing
-from pathlib import Path
-import re
-import sqlite3
+"""Authenticated dashboard access to MySQL reports and index candles."""
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
 
-from app.api.market_data import Code, Market, market_name
-from app.services.market_data_queries import MarketDataQueries
+from app.api.market_data import Code, Market, market_name, mysql_reader
+from app.services.dashboard_access import require_dashboard_access
 from app.services.taiwan_market_indices import INDEX_PRODUCTS
 
-LOCAL_DB = Path(__file__).resolve().parents[2] / "tests" / "output" / "market_data_p345" / "workflow.sqlite3"
 router = APIRouter(prefix="/api/local/dashboard", include_in_schema=False)
 Dataset = Literal["institutional_stock", "institutional_market", "margin", "revenue", "income", "balance"]
 Period = Annotated[str | None, Query(max_length=10)]
 Scope = Literal["stocks", "securities"]
-
-
-def require_local(request):
-    host = request.headers.get("host", "")
-    if (
-        request.client is None
-        or request.client.host not in {"127.0.0.1", "::1"}
-        or not re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", host, re.IGNORECASE)
-        or any(name in request.headers for name in ("forwarded", "x-forwarded-for", "x-forwarded-host"))
-        or request.headers.get("sec-fetch-site") not in (None, "same-origin", "none")
-        or request.headers.get("origin") not in (None, f"{request.url.scheme}://{host}")
-    ):
-        raise HTTPException(403, "請從本機的 dashboard 頁面查詢。")
 
 
 def selected_period(periods, period):
@@ -40,9 +22,7 @@ def selected_period(periods, period):
 
 def read_report(dataset, market, period, scope, code=None):
     try:
-        with closing(sqlite3.connect(LOCAL_DB.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
-            db.execute("BEGIN")
-            repo = MarketDataQueries(db)
+        with mysql_reader() as repo:
             if dataset == "institutional_market":
                 market = market or (repo.stock_market(code) if code else None)
                 segment = scope if market == "TPEx" else "published"
@@ -57,8 +37,10 @@ def read_report(dataset, market, period, scope, code=None):
             selected = selected_period(periods, period)
             rows = repo.current(dataset, selected, selected, stock_code=stock_code, market=market,
                                 segment=segment)["data"] if selected else []
-    except sqlite3.Error as exc:
-        raise HTTPException(503, "目前無法讀取本機歷史報表，請確認回填資料庫已準備好。") from exc
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        raise HTTPException(503, "暫時無法讀取 MySQL 籌碼與基本面報表，請確認資料庫連線。") from exc
     except ValueError as exc:
         if str(exc) != "ambiguous_market":
             raise
@@ -74,7 +56,7 @@ def market_data_preview(
     request: Request, response: Response, code: Code, dataset: Dataset = "institutional_stock",
     market: Market | None = None, period: Period = None, scope: Scope = "stocks",
 ):
-    require_local(request)
+    require_dashboard_access(request)
     response.headers["Cache-Control"] = "private, no-store"
     return read_report(dataset, market_name(market), period, scope, code)
 
@@ -84,7 +66,7 @@ async def market_summary(
     request: Request, response: Response, market: Market,
     dataset: Literal["index", "institutional_market"] = "index", period: Period = None, scope: Scope = "stocks",
 ):
-    require_local(request)
+    await run_in_threadpool(require_dashboard_access, request)
     response.headers["Cache-Control"] = "private, no-store"
     market = market_name(market)
     if dataset == "institutional_market":

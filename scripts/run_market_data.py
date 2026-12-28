@@ -14,10 +14,12 @@ from scripts.collect_market_history import (
     DEFAULT_OUTPUT, PROJECT, REQUEST_INTERVAL, TAIPEI, Job, Reader, chip_jobs, financial_jobs, revenue_jobs, save_json,
 )
 from scripts.import_market_data import connect_mysql
+from scripts.market_data_calendar import official_calendar
+from scripts.market_data_openapi import open_data_plan
 from scripts.market_data_store import MarketDataStore, sqlite_schema
 from scripts.market_data_workflow import (
     GROUPS, WORKFLOW_DDL, backfill_done, backfill_page, checkpoints, run_jobs,
-    scheduled_page, schedule_plan, trading_days, workflow_lock,
+    scheduled_page, schedule_plan, source_id, trading_days, workflow_lock,
 )
 
 OUTPUT = DEFAULT_OUTPUT.parent / "market_data_p345"
@@ -71,14 +73,14 @@ def load_coverage(path):
     return manifest
 
 
-def manual_jobs(args, now):
+def manual_jobs(args, now, calendar):
     if args.report:
         return cached_jobs(args)
     validate_period(args.period, args.group)
     today = now.astimezone(TAIPEI).date()
     if args.group == "daily":
         day = date.fromisoformat(args.period)
-        if day > today or trading_days(read_json(args.calendar), day, 1)[0] != args.period:
+        if day > today or trading_days(calendar, day, 1)[0] != args.period:
             raise ValueError("manual_period_requires_verified_trading_day")
     elif args.group == "revenue" and args.period >= today.strftime("%Y-%m"):
         raise ValueError("manual_month_not_ended")
@@ -93,12 +95,22 @@ def run(args):
     now = datetime.fromisoformat(args.at) if args.at else datetime.now(TAIPEI)
     if now.utcoffset() is None:
         raise ValueError("--at requires an explicit UTC offset")
+    today = now.astimezone(TAIPEI).date()
+    calendar = read_json(args.calendar) if args.mode != "backfill" else {}
+    if args.open_data and (args.mode == "scheduled" or args.group == "daily"):
+        calendar = official_calendar(today, calendar, refresh=args.live)
     if args.mode == "scheduled":
-        planned, deferred = schedule_plan(now, read_json(args.calendar), {args.group} if args.group else GROUPS,
+        planned, deferred = schedule_plan(now, calendar, {args.group} if args.group else GROUPS,
                                           include_board=args.live or not args.run)
+        if args.open_data:
+            planned = open_data_plan(planned)
+            if now.astimezone(TAIPEI).hour == 22:
+                planned = [(job, refresh or job.dataset in GROUPS["daily"]) for job, refresh in planned]
         jobs = [job for job, _ in planned]
     elif args.mode == "manual":
-        jobs, deferred = manual_jobs(args, now), []
+        jobs, deferred = manual_jobs(args, now, calendar), []
+        if args.open_data:
+            jobs = [job for job, _ in open_data_plan((job, False) for job in jobs)]
     else:
         jobs, deferred = cached_jobs(args), []
     if not args.run:
@@ -106,7 +118,9 @@ def run(args):
                           "next_report_keys": [job.key for job in jobs[:args.limit]]}, ensure_ascii=False))
         return 0
     approved, coverage = [], {}
-    if args.live:
+    if args.live and args.open_data:
+        approved = {source_id(job) for job in jobs}
+    elif args.live:
         approved = read_json(args.approved_sources)
         if not isinstance(approved, list) or not approved or not all(isinstance(key, str) for key in approved):
             raise ValueError("approved_sources_requires_a_list_of_source_ids")
@@ -122,7 +136,7 @@ def run(args):
                 connection.executescript(sqlite_schema() + sqlite_schema(WORKFLOW_DDL))
             progress = checkpoints(store)
             if args.mode == "scheduled":
-                selected = scheduled_page(planned, progress, now, args.limit)
+                selected = scheduled_page(planned, progress, now, args.limit, accept_partial=args.open_data)
             elif args.mode == "backfill":
                 selected = backfill_page(jobs, progress, args.limit)
             else:
@@ -134,11 +148,13 @@ def run(args):
                 reader.blocked = set(read_json(reader.block_file)) if reader.block_file.exists() else set()
             else:
                 reader = Reader(DEFAULT_OUTPUT, offline=True)
-            result = run_jobs(store, reader, selected, live=args.live, approved=approved, coverage=coverage)
+            result = run_jobs(store, reader, selected, live=args.live, approved=approved, coverage=coverage,
+                              accept_partial=args.open_data)
             if args.mode == "backfill":
                 progress = checkpoints(store)
                 result["remaining_reports"] = sum(not backfill_done(progress.get(job.key)) for job in jobs)
-            result.update(mode=args.mode, planned_reports=len(jobs), selected_reports=len(selected), deferred=deferred)
+            result.update(mode=args.mode, planned_reports=len(jobs), selected_reports=len(selected), deferred=deferred,
+                          **{k: calendar[k] for k in ("annual_calendar_refresh_error",) if k in calendar})
             folder = OUTPUT / ("mysql_runs" if args.apply_mysql else "sqlite_runs")
             folder.mkdir(exist_ok=True)
             save_json(folder / f"{result['run_id']}.json", result)
@@ -163,6 +179,8 @@ def main():
     parser.add_argument("--calendar", type=Path, default=CALENDAR)
     parser.add_argument("--limit", type=int, default=25)
     parser.add_argument("--live", action="store_true", help="Request explicitly approved official sources")
+    parser.add_argument("--open-data", action="store_true",
+                        help="Use date-checked official OpenAPI feeds and the annual open-data calendar")
     parser.add_argument("--approved-sources", type=Path)
     parser.add_argument("--coverage", type=Path)
     parser.add_argument("--interval", type=float, default=REQUEST_INTERVAL)
@@ -186,8 +204,11 @@ def main():
         parser.error("manual report count exceeds --limit")
     if args.apply_mysql != bool(args.confirm_database) or (args.apply_mysql and not args.run):
         parser.error("MySQL writes require --run --apply-mysql --confirm-database")
-    if args.live and (not args.run or not args.approved_sources or not args.coverage or args.at or args.mode == "backfill"):
-        parser.error("--live requires --run, source approval and coverage manifests, and a real-time scheduled/manual run")
+    if args.open_data and (args.mode == "backfill" or args.report or (args.run and not args.live)):
+        parser.error("--open-data is for scheduled or period-based manual plans and live runs")
+    if args.live and (not args.run or args.at or args.mode == "backfill"
+                      or (not args.open_data and not (args.approved_sources and args.coverage))):
+        parser.error("--live requires --run and a real-time run with --open-data or source and coverage manifests")
     try:
         return run(args)
     except (OSError, ValueError, KeyError, TypeError) as exc:

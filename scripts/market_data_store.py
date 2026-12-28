@@ -119,7 +119,10 @@ def prepare_rows(job, report):
         if report["value_basis"] != basis:
             raise ValueError("unexpected_financial_period_type")
         for key, record, _, _ in validated:
-            rows.append((key, record["name"], year, quarter, statement, "ci", None, basis))
+            industry = report.get("industry_schema", "ci")
+            if industry != (job.segment or "ci"):
+                raise ValueError("financial_industry_identity_mismatch")
+            rows.append((key, record["name"], year, quarter, statement, industry, None, basis))
             for label, amount in record["values"].items():
                 facts.append((key, label, None, exact_decimal(amount), report["units"][label]))
     else:
@@ -164,7 +167,7 @@ class MarketDataStore:
         origin = f"{url.scheme}://{url.netloc}"
         identity = (source_id, job.dataset, job.market, job.period, segment)
         metadata = {key: report[key] for key in (
-            "source", "units", "source_fields", "period_provenance", "value_basis", "latest_quarter_partial",
+            "source", "units", "source_fields", "period_provenance", "value_basis", "latest_quarter_partial", "industry_schema",
         ) if key in report}
         summary = {"rows": len(rows), "facts": len(facts), "flagged_rows": flagged}
         self.begin()

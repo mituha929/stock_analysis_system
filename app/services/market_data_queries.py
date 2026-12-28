@@ -1,4 +1,4 @@
-"""Read only the currently effective version of each verified report."""
+"""Read current reports or the versions proven available at a decision time."""
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -90,25 +90,48 @@ class MarketDataQueries:
         """, params)
         return [row[0] for row in rows]
 
-    def current(self, dataset, start, end, *, stock_code=None, market=None, segment=None, page=(50, 0)):
+    def current(self, dataset, start, end, *, stock_code=None, market=None, segment=None, page=(50, 0), as_of=None):
         limit, offset = page
         table, identity, fields = TABLES[dataset]
         extra_fields = ", ".join(f"d.{column}" for column in (*identity, *fields))
         conditions = ["s.dataset = ?", "s.period BETWEEN ? AND ?"]
         params = [dataset, start, end]
+        snapshot = "p.revision = s.current_revision"
+        completeness = "CASE WHEN c.coverage_verified = 1 AND c.accepted_raw_sha256 = p.raw_sha256 THEN 1 ELSE 0 END"
+        checkpoint = "LEFT JOIN market_data_checkpoints c ON c.report_key = s.report_key"
+        updated_at = "p.imported_at"
+        if as_of is not None:
+            if as_of.utcoffset() is None:
+                raise ValueError("as_of requires an explicit UTC offset")
+            cutoff = as_of.astimezone(timezone.utc).replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+            snapshot = "p.available_at IS NOT NULL"
+            conditions.extend((
+                "p.available_at <= ?",
+                "(p.published_at IS NULL OR p.published_at <= p.available_at)",
+                """NOT EXISTS (
+                    SELECT 1 FROM market_data_snapshots later
+                    WHERE later.report_key = p.report_key AND later.available_at <= ?
+                      AND (later.published_at IS NULL OR later.published_at <= later.available_at)
+                      AND (later.available_at > p.available_at
+                           OR (later.available_at = p.available_at AND later.revision > p.revision))
+                )""",
+            ))
+            params.extend((cutoff, cutoff))
+            # Checkpoints and import times describe the present database state.
+            completeness, checkpoint, updated_at = "0", "", "NULL"
         for value, column in ((stock_code, "d.stock_code"), (market, "s.market"), (segment, "s.segment")):
             if value is not None:
                 conditions.append(f"{column} = ?")
                 params.append(value)
         rows = self.select(f"""
-            SELECT s.market, s.period, s.segment, s.report_key, s.current_revision, s.source_id,
-                p.source_metadata, p.published_at, p.available_at, p.imported_at,
-                CASE WHEN c.coverage_verified = 1 AND c.accepted_raw_sha256 = p.raw_sha256 THEN 1 ELSE 0 END,
+            SELECT s.market, s.period, s.segment, s.report_key, p.revision, s.source_id,
+                p.source_metadata, p.published_at, p.available_at, {updated_at},
+                {completeness},
                 {extra_fields}
             FROM market_data_series s
-            JOIN market_data_snapshots p ON p.report_key = s.report_key AND p.revision = s.current_revision
-            JOIN market_data_{table} d ON d.report_key = s.report_key AND d.revision = s.current_revision
-            LEFT JOIN market_data_checkpoints c ON c.report_key = s.report_key
+            JOIN market_data_snapshots p ON p.report_key = s.report_key AND {snapshot}
+            JOIN market_data_{table} d ON d.report_key = s.report_key AND d.revision = p.revision
+            {checkpoint}
             WHERE {' AND '.join(conditions)}
             ORDER BY s.period DESC, s.market, s.segment, d.{identity[0]}
             LIMIT ? OFFSET ?
@@ -123,6 +146,10 @@ class MarketDataQueries:
                         source={"id": source_id, "url": meta["source"]["source_url"]},
                         unit=meta["units"], published_at=timestamp(published_at), available_at=timestamp(available_at),
                         last_updated_at=timestamp(updated_at), is_complete=bool(complete))
+            if as_of is not None:
+                evidence = meta.get("availability_evidence")
+                if evidence:
+                    item["availability_evidence"] = evidence
             if dataset == "institutional_market":
                 item["net_difference_flag"] = bool(item["net_difference_flag"])
                 item["net_difference_twd"] = amount(item["net_difference_twd"])
@@ -144,7 +171,7 @@ class MarketDataQueries:
             "data": data, "period": {"start": start, "end": end}, "unit": units,
             "source": list({item["source"]["id"]: item["source"] for item in data}.values()),
             "published_at": publication_times.pop() if len(publication_times) == 1 else None,
-            "last_updated_at": max((item["last_updated_at"] for item in data), default=None),
+            "last_updated_at": max((item["last_updated_at"] for item in data if item["last_updated_at"]), default=None),
             "is_complete": bool(data) and all(item["is_complete"] for item in data),
             "limit": limit, "offset": offset, "next_offset": offset + limit if len(rows) > limit and offset + limit <= 5000 else None,
         }

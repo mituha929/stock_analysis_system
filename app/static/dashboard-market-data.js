@@ -55,7 +55,9 @@
   function formatAmount(value) {
     if (value == null) return "—";
     const parts = /^(-?)(\d+)(\.\d+)?$/.exec(String(value));
-    return parts ? parts[1] + parts[2].replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (parts[3] || "") : String(value);
+    if (!parts) return String(value);
+    const fraction = (parts[3] || "").replace(/0+$/, "").replace(/\.$/, "");
+    return parts[1] + parts[2].replace(/\B(?=(\d{3})+(?!\d))/g, ",") + fraction;
   }
 
   function makeTable(headers, caption) {
@@ -78,7 +80,7 @@
     const rows = payload.data;
     const market = markets[payload.market];
     if (!rows.length) {
-      status.textContent = "目前沒有符合條件的本機報表。";
+      status.textContent = "目前沒有符合條件的報表。";
       return;
     }
     if (payload.dataset === "index") {
@@ -187,8 +189,12 @@
     const path = market ? `market-summary/${marketInput.value}` : `market-data/${encodeURIComponent(code)}`;
     status.textContent = "載入資料…";
     result.setAttribute("aria-busy", "true");
+    let loginRequired = false;
     try {
-      const response = await fetch(`/api/local/dashboard/${path}?${params}`, {signal: active.signal});
+      const response = await fetch(`/api/local/dashboard/${path}?${params}`,
+        {signal: active.signal, headers: {"X-Requested-With": "XMLHttpRequest"}});
+      loginRequired = response.status === 401 || response.redirected;
+      if (response.redirected) throw new Error("登入已過期，請重新登入後查詢。");
       const payload = await response.json();
       if (controller !== active) return;
       if (!response.ok) {
@@ -202,6 +208,15 @@
       if (controller !== active || error.name === "AbortError") return;
       status.textContent = error.message || "暫時無法讀取報表。";
       status.classList.add("error");
+      if (loginRequired) {
+        const login = element("button", "重新登入");
+        login.type = "button";
+        login.addEventListener("click", () => {
+          const returnTo = encodeURIComponent(`${window.location.origin}/dashboard`);
+          window.location.assign(`/cdn-cgi/access/logout?returnTo=${returnTo}`);
+        });
+        result.append(login);
+      }
     } finally {
       if (controller === active) result.setAttribute("aria-busy", "false");
     }

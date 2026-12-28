@@ -1,14 +1,14 @@
 """Pure evaluator. None means unknown, never a successful != comparison."""
 import operator
 
-from app.rules.fields import FIELDS
+from app.rules.fields import ALL_FIELDS
 from app.rules.schemas import FieldReference, Rule, RuleGroup, number
 
 COMPARISONS = {">": operator.gt, ">=": operator.ge, "<": operator.lt, "<=": operator.le, "==": operator.eq, "!=": operator.ne}
 
 
 def valid(field, value):
-    kind = FIELDS[field]
+    kind = ALL_FIELDS[field]
     return number(value) if kind == "number" else type(value) is (bool if kind == "boolean" else str)
 
 

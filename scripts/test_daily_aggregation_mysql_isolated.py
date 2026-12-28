@@ -79,9 +79,11 @@ def main():
             cache=None
             corrected=False
             pending=False
+            def __init__(self):
+                self.spans = []
             def fetch_historical_candles(self,symbol,interval,first,last,**kwargs):
                 assert symbol=='AGG' and interval=='day' and not self.pending and kwargs['cache_result'] is False
-                self.pending=True; events.append('fetch_day')
+                self.pending=True; events.append('fetch_day'); self.spans.append((first,last))
                 return [bar(day,price=20 if self.corrected and day==END else 10,
                             volume=7 if self.corrected and day==END else 100)
                         for day in (first+timedelta(days=i) for i in range((last-first).days+1))
@@ -190,6 +192,59 @@ def main():
                         "ON p.job_table='candle_backfill_jobs' AND p.job_id=j.id WHERE j.id=%s",(owned['id'],))[0]
             assert state==(END,0),state
             checks.append('OHLCV, metadata, checked/verified dates, count and cursor roll back atomically')
+
+            cutoff = date(2026,12,24)
+            vendor.corrected = False
+            scopes = []
+            for interval,target,goal in (('day',1200,10),('week',560,5),('month',100,2)):
+                derived = interval != 'day'
+                summary = repo.plan_batch(0,interval,cutoff,target,'candles','candle_backfill_jobs','instruments',
+                                          only_symbols=['AGG'],refresh_bars=goal,aggregate_from_day=derived,
+                                          fresh_daily=True)
+                scopes.append(dict(market_no=0,interval=interval,end_date=cutoff,as_of_date=cutoff,
+                                   start_date=summary['start_date'],job_table='candle_backfill_jobs',
+                                   candle_table='candles',instrument_table='instruments',batch_v2=True,
+                                   planned_on=date.today().isoformat(),planner_version=4 if derived else 3,
+                                   target_bars=target,refresh_bars=goal,aggregate_from_day=derived,
+                                   allowed_ids=summary['fresh_job_ids'],run_id=148))
+
+            # Reopen the repository for each scope to validate durable reuse,
+            # including the exact 12/11–12/24 overlap from a completed day job.
+            vendor.spans.clear()
+            for work in scopes:
+                reopened = MySQLCandleRepository(repo.settings)
+                result = BackfillRunner(vendor,reopened,control).run([work])
+                assert result['completed']==1 and not result['failed'],result
+            assert vendor.spans==[(date(2026,12,11),cutoff),
+                                  (date(2026,11,23),date(2026,12,10)),
+                                  (date(2026,11,2),date(2026,11,20))],vendor.spans
+            for interval,first in (('week',date(2026,11,23)),('month',date(2026,11,1))):
+                raw = [bar(d) for d in (first+timedelta(days=i) for i in range((cutoff-first).days+1))
+                       if trading_day_status(d)[0]]
+                expected = [(v.timestamp.date(),v.open,v.high,v.low,v.close,v.volume,v.source_bars)
+                            for v in aggregate_daily(raw,interval,first,cutoff)]
+                actual = query("""SELECT DATE(c.candle_time),c.open_price,c.high_price,c.low_price,c.close_price,c.volume,a.source_bars
+                    FROM candles c JOIN candle_daily_aggregate_state a ON a.candle_table='candles'
+                    AND a.symbol=c.symbol AND a.candle_time=c.candle_time AND a.interval_code=c.interval_code
+                    WHERE c.symbol='AGG' AND c.interval_code=%s AND a.as_of_date=%s ORDER BY c.candle_time""",(interval,cutoff))
+                assert actual==expected,(interval,actual,expected)
+            checks.append('Dec 24 weekly and monthly match full-refetch OHLCV and source counts; only uncovered sessions requested')
+
+            source = dict(candle_table='candles',job_table='candle_backfill_jobs',market_no=0,
+                          symbol='AGG',daily_source_run_id=148)
+            check_date = date(2026,12,14)
+            assert len(repo.load_daily_source(source,check_date,check_date))==1
+            assert not repo.load_daily_source(dict(source,daily_source_run_id=149),check_date,check_date)
+            assert not repo.load_daily_source(dict(source,market_no=1),check_date,check_date)
+            with repo.transaction() as cursor:
+                cursor.execute("UPDATE candle_backfill_jobs SET status='pending' WHERE id=%s",(scopes[0]['allowed_ids'][0],))
+            assert not repo.load_daily_source(source,check_date,check_date)
+            with repo.transaction() as cursor:
+                cursor.execute("UPDATE candle_backfill_jobs SET status='completed' WHERE id=%s",(scopes[0]['allowed_ids'][0],))
+                cursor.execute("UPDATE candles SET fetched_at=fetched_at+INTERVAL 1 SECOND WHERE symbol='AGG' "
+                               "AND interval_code='day' AND candle_time=%s",(check_date,))
+            assert not repo.load_daily_source(source,check_date,check_date)
+            checks.append('reuse rejects other batches, other markets, unfinished day jobs and newer candle revisions')
 
         print(json.dumps(dict(passed=len(checks),checks=checks,capital_dll_used=False,
                               production_database_modified=False),ensure_ascii=False),flush=True)

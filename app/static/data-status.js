@@ -142,13 +142,18 @@ function renderScheduleLogs(logs) {
     const row = document.createElement("tr");
     const statusCell = td(statusLabels[log.status] || log.status, `log-${log.status}`);
     const productText = `整張 ${log.board_instrument_count}／零股 ${log.odd_lot_instrument_count}`;
-    const jobText = `排入 ${log.queued_jobs}／處理 ${log.processed_jobs}／成功 ${log.completed_jobs}／不足 ${log.insufficient_jobs}／失敗 ${log.failed_jobs}`;
+    const currentCounters = log.counter_scope === "run_attempts";
+    const jobText = currentCounters
+      ? `本輪排入 ${log.queued_jobs} 筆／處理 ${log.processed_jobs} 次／成功 ${log.completed_jobs} 次／不足 ${log.insufficient_jobs} 次／失敗 ${log.failed_jobs} 次`
+      : `排入 ${log.queued_jobs} 筆／舊版累積統計，詳見詳細資訊`;
     row.append(
       td(dateTime(log.started_at)), td(dateTime(log.updated_at)), statusCell, td(stageLabels[log.stage] || log.stage),
       td(productText), td(jobText),
     );
     const detail = rowDetails(`log:${log.id || `${log.started_at}:${index}`}`, 7, [
       ["訊息", log.message], ["錯誤訊息", log.error_message],
+      ["計數口徑", currentCounters ? "僅本輪處理結果次數；同一工作重試可計為多次，不能用來當作商品數或完成率。" : "舊版處理／成功／不足／失敗為跨輪累積值，缺少可靠的單輪基準，不能當成本輪待抓數。"],
+      [currentCounters ? "本輪處理結果" : "原始累積紀錄", `處理 ${log.processed_jobs}／成功 ${log.completed_jobs}／不足 ${log.insufficient_jobs}／失敗 ${log.failed_jobs}`],
     ]);
     row.appendChild(detail.cell);
     body.append(row, detail.detailRow);

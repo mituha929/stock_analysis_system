@@ -17,6 +17,7 @@ from app.schemas.models import (
     StaleBackfillPlan, StaleBackfillResponse, StockListResponse, Tick, WatchlistItemRequest,
 )
 from app.services.backfill_scheduler import DailyBackfillConfig
+from app.services.backfill_run_progress import log_counts, run_counts
 from app.services.capital_dll_quote_service import CapitalApiError, CapitalQuoteService, STOCK_LIST_MARKETS
 from app.services.capital_history_service import CapitalHistoryError, INTERVAL_OPTIONS, max_history_days, validate_history_range
 from app.services.capital_history_connection import is_history_connection_error
@@ -887,19 +888,23 @@ def _run_stale_backfill_unlocked(
     result = BackfillRunner(
         capital, repository=MySQLCandleRepository(), progress=progress_callback,
     ).run(plans, target_bars, **({"owns_worker_lock":True} if owns_worker_lock else {}))
-    if plans and plans[0].get("run_id"):
+    run_ids = list(dict.fromkeys(p["run_id"] for p in plans if p.get("run_id")))
+    for run_id in run_ids:
         try:
-            message = result.get("pause_reason", f"本輪正常抓取已結束；{result['deferred']} 筆工作保留待補" if result.get("deferred") else "本輪 K 線抓取已結束")
+            stats = run_counts(result, run_id)
+            message = result.get("pause_reason") or "本輪 K 線抓取已結束；已保存各批次進度"
             if result.get('pending_review'):
                 message += '；'+pending_review_text(result)
             waiting = bool(result.get("deferred") or result.get('audit_pending_symbols'))
             reviews = bool(result.get('pending_review'))
+            counts = log_counts(result, run_id) if stats is not None or (not result.get("run_statistics") and len(run_ids) == 1) else {}
+            if "queued_jobs" not in counts:
+                counts["queued_jobs"] = sum(int(p.get("planned_jobs") or 0) for p in plans if p.get("run_id") == run_id)
+            failed = int((stats or result).get("failed", 0))
             MySQLCandleRepository().update_daily_backfill_run(
-                plans[0]["run_id"], status="paused" if result.get("paused") or waiting else ("error" if result["failed"] else "waiting_review" if reviews else "completed"),
+                run_id, status="paused" if result.get("paused") or waiting else ("error" if failed else "waiting_review" if reviews else "completed"),
                 stage="waiting_backfill" if waiting else result.get("pause_kind") or ("waiting_review" if reviews else "completed"),
-                processed_jobs=result["processed"], completed_jobs=result["completed"],
-                insufficient_jobs=result["insufficient_history"], failed_jobs=result["failed"],
-                message=message, finished=True,
+                **counts, message=message, finished=True,
             )
         except MySQLRepositoryError:
             pass
@@ -1343,6 +1348,9 @@ def run_scheduled_backfill(
         if created or priority.get("phase") in {"waiting_stop", "ready"}:
             _resume_scheduled_daily_priority(capital)
             return "queued", "每日更新已排入；目前抓取將在區間保存後安全暫停"
+        priority_day = (priority.get("settings") or {}).get("as_of_date")
+        if priority.get("phase") == "running" and priority_day and settings["as_of_date"] <= priority_day:
+            return "queued", "相同或較新交易日的每日更新已在執行，不重建舊排程"
     if not BACKFILL_WORKER_LOCK.acquire(blocking=False):
         return "waiting_worker", "已有回補執行或準備中；保留當日排程，稍後重試"
     try:
@@ -1390,7 +1398,7 @@ def _resume_scheduled_daily_priority(capital):
                 target_bars_by_interval=options["target_bars_by_interval"],
                 refresh_bars_by_interval=options["refresh_bars_by_interval"],
                 aggregate_week_month_from_day=bool(options["aggregate_week_month_from_day"]), resume=True)
-            _run_scheduled_backfill_owned(capital, config, skip_day_integrity=True,
+            _run_scheduled_backfill_owned(capital, config, skip_day_integrity=True, scheduled_token=task["id"],
                                          force_completed_refresh=True, fresh_daily=True)
             control.finish_scheduled_priority(task["id"])
     except CapitalProcessLockError:
@@ -1419,7 +1427,8 @@ def run_scheduled_day_integrity(capital, config):
 
 
 def _run_scheduled_backfill_owned(capital, config, *, manual=False,
-                                  force_completed_refresh=False, skip_day_integrity=False, fresh_daily=False):
+                                  force_completed_refresh=False, skip_day_integrity=False, fresh_daily=False,
+                                  scheduled_token=None):
     interval_text = ",".join(config.intervals)
     if not capital.quote_ready:
         return (
@@ -1428,6 +1437,9 @@ def _run_scheduled_backfill_owned(capital, config, *, manual=False,
         )
     control = BackfillControl()
     saved = control.snapshot()
+    if scheduled_token and ((saved.get("scheduled_daily_priority") or {}).get("id") != scheduled_token
+                            or (saved.get("scheduled_daily_priority") or {}).get("phase") != "ready"):
+        return "queued", "較新日期的每日更新已接手；不啟動舊排程"
     if saved.get("preparation_pending") or saved.get("preparation_complete") is False:
         return "paused", "完整重抓尚未準備完成；排程不覆寫其工作"
     if saved.get("pause_requested"):
@@ -1454,7 +1466,9 @@ def _run_scheduled_backfill_owned(capital, config, *, manual=False,
                 'waiting_review' if result.get('pending_review') else 'error' if result.get('failed') else 'completed'),message
     repository = MySQLCandleRepository()
     pending = saved.get("pending_schedule") or {}
+    counter_version = int(pending.get("counter_version", 0 if pending.get("run_id") else 2))
     run_id = pending.get("run_id") or repository.start_daily_backfill_run({
+        "counter_version": counter_version,
         "markets": list(config.markets),
         "intervals": list(config.intervals),
         "target_bars_by_interval": config.target_bars_by_interval,
@@ -1465,7 +1479,7 @@ def _run_scheduled_backfill_owned(capital, config, *, manual=False,
         "local_time": config.local_time.strftime("%H:%M"),
         "as_of_date": config.as_of_date.isoformat() if config.as_of_date else None,
     })
-    pending_state = dict(run_id=run_id,markets=list(config.markets),intervals=list(config.intervals),
+    pending_state = dict(run_id=run_id,counter_version=counter_version,markets=list(config.markets),intervals=list(config.intervals),
                    target_bars_by_interval=config.target_bars_by_interval,
                    refresh_bars_by_interval=config.refresh_bars_by_interval,
                    aggregate_week_month_from_day=config.aggregate_week_month_from_day,
@@ -1475,8 +1489,12 @@ def _run_scheduled_backfill_owned(capital, config, *, manual=False,
                    **({"skip_day_integrity":True} if skip_day_integrity else {}))
     takeover = control.snapshot().get("manual_daily_run") or {}
     priority = control.snapshot().get("scheduled_daily_priority") or {}
+    if scheduled_token and (priority.get("id") != scheduled_token or priority.get("phase") != "ready"):
+        repository.update_daily_backfill_run(run_id,status="paused",stage="scheduled_switch",
+            message="較新交易日已接手，舊排程未啟動",finished=True)
+        return "queued", "較新日期的每日更新已接手；不覆寫其切換狀態"
     if priority.get("phase") == "ready":
-        if not control.start_scheduled_daily(priority["id"], pending_state):
+        if not control.start_scheduled_daily(scheduled_token or priority["id"], pending_state):
             repository.update_daily_backfill_run(run_id,status="paused",stage="scheduled_switch",
                 message="使用者在新每日工作啟動前要求暫停",finished=True)
             return "paused", "使用者要求暫停；未開始每日工作"
@@ -1532,6 +1550,7 @@ def _run_scheduled_backfill_owned(capital, config, *, manual=False,
         queued_jobs = sum(plan.queued_jobs for plan in plans)
         for item in queued_work:
             item["run_id"] = run_id
+            item["counter_version"] = counter_version
             item["refresh_bars"] = config.refresh_bars_by_interval[item["interval"]]
             if force_completed_refresh:
                 item["force_completed_refresh"] = True
@@ -1578,6 +1597,7 @@ def _run_scheduled_backfill_owned(capital, config, *, manual=False,
 
         def persist_progress(progress: dict[str, Any]) -> None:
             nonlocal queued_jobs
+            progress = run_counts(progress, run_id) or progress
             queued_jobs = int(progress.get("queued_jobs",queued_jobs))
             repository.update_daily_backfill_run(
                 run_id, status="running", stage="backfilling_kline",
@@ -1626,14 +1646,14 @@ def _run_scheduled_backfill_owned(capital, config, *, manual=False,
             message = f'{sync_message}；本輪正常抓取已結束；{pending_review_text(result)}'
         if reviews and (paused or waiting):
             message += '；'+pending_review_text(result)
+        final_counts = log_counts(result, run_id)
+        final_counts.setdefault("queued_jobs", queued_jobs)
         repository.update_daily_backfill_run(
             run_id, status=state,
             stage=(result.get("pause_kind") or "connection_paused") if paused else "waiting_backfill" if waiting else 'waiting_review' if reviews else ("completed" if state == "completed" else "kline_failed"),
             board_instrument_count=board_count,
             odd_lot_instrument_count=odd_lot_count,
-            queued_jobs=queued_jobs,
-            processed_jobs=result["processed"], completed_jobs=result["completed"],
-            insufficient_jobs=result["insufficient_history"], failed_jobs=result["failed"],
+            **final_counts,
             message=message,
             error_message=(
                 result["pause_reason"] if paused else

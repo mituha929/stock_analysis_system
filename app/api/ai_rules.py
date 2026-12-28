@@ -16,6 +16,7 @@ from app.services.screener_repository import ScreenerRepository
 from app.services.screener_service import screen
 from app.services.screener_quality import ScreenerQuality
 from app.services.mysql_instrument_repository import MySQLRepositoryError
+from app.services.v3_watchlist import resolve_watchlist
 
 router = APIRouter(prefix="/api/v1/ai/rules")
 parse_lock = Lock()
@@ -53,12 +54,10 @@ def preview_rules(payload: PreviewRequest, request: Request):
     issues=input_issues(payload.text,payload.settings)
     watchlist=None
     if payload.settings.universe.kind=="watchlist":
-        capital=getattr(request.app.state,"capital_service",None)
-        if capital is None:
-            issues.append("自選股服務尚未啟動；請選市場或指定股票範圍。")
-        else:
-            # Local list only. This does not login/subscribe or invoke the DLL.
-            watchlist=capital.watchlist()
+        try:
+            watchlist=resolve_watchlist(request)
+        except HTTPException as exc:
+            issues.append(str(exc.detail))
     parsed=None if issues or watchlist==[] else parse_rules(ParseRequest(text=payload.text,history_interval=payload.history_interval))
     try:
         return make_preview(payload.text,payload.settings,parsed,issues,watchlist)

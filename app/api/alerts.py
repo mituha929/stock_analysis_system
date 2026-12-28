@@ -4,11 +4,14 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from app.schemas.alerts import AlertCreate, AlertEnabled
+from app.services.v3_alert_handoff import MOVED_MESSAGE
 
 router = APIRouter(prefix="/api/v1/alerts", tags=["V3 提醒引擎"])
 
 
 def service(request: Request):
+    if getattr(request.app.state, "alerts_moved", False):
+        raise HTTPException(410, MOVED_MESSAGE)
     instance = getattr(request.app.state, "alert_service", None)
     if instance is None:
         raise HTTPException(503, "提醒引擎未啟動")

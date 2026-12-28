@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.rules.fields import FIELDS
+from app.rules.fields import ALL_FIELDS, MARKET_FIELDS
 from app.rules.validation import leaf_errors, number
 
 
@@ -17,7 +17,7 @@ class FieldReference(StrictModel):
 
     @model_validator(mode="after")
     def supported(self):
-        if self.field not in FIELDS:
+        if self.field not in ALL_FIELDS:
             raise ValueError(f"unsupported_field: {self.field}")
         return self
 
@@ -43,10 +43,23 @@ class RuleGroup(StrictModel):
     rules: list[Rule | RuleGroup] = Field(min_length=1, max_length=100)
 
 
+def rule_fields(rule):
+    if isinstance(rule, RuleGroup):
+        return set().union(*(rule_fields(child) for child in rule.rules))
+    return {rule.field, rule.value.field} if isinstance(rule.value, FieldReference) else {rule.field}
+
+
 class RuleTestRequest(StrictModel):
+    allow_market_fields: ClassVar[bool] = False
     rule: Rule | RuleGroup
     history_interval: Literal["1m", "5m", "15m", "60m", "day", "week", "month"] = "day"
     candle_table: str = Field(default="candles", pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+    @model_validator(mode="after")
+    def validate_market_fields(self):
+        if not self.allow_market_fields and rule_fields(self.rule) & MARKET_FIELDS.keys():
+            raise ValueError("籌碼與基本面條件請使用私有 market-data/screen 或 market-data/backtest")
+        return self
 
     @model_validator(mode="before")
     @classmethod

@@ -1,7 +1,7 @@
 """Bounded, side-effect-free validation with JSON Pointer error locations."""
 import math
 
-from app.rules.fields import BOUNDS, FIELDS, TRENDS, field_operators
+from app.rules.fields import ALL_FIELDS, BOUNDS, TRENDS, compatible_field, field_operators
 
 MAX_DEPTH = 10
 MAX_NODES = 100
@@ -40,10 +40,10 @@ def shape_errors(data, expected, path):
 def leaf_errors(data, path="/rule"):
     errors = shape_errors(data, {"field", "operator", "value"}, path)
     field = data.get("field")
-    if not isinstance(field, str) or field not in FIELDS:
+    if not isinstance(field, str) or field not in ALL_FIELDS:
         errors.append(issue("unsupported_field", path + "/field", "欄位不在白名單，請查詢 /api/v1/rules/fields。"))
         return errors
-    kind, op = FIELDS[field], data.get("operator")
+    kind, op = ALL_FIELDS[field], data.get("operator")
     if not isinstance(op, str) or op not in field_operators(field):
         errors.append(issue("unsupported_operator", path + "/operator", "此欄位不支援該運算子。"))
         return errors
@@ -53,10 +53,10 @@ def leaf_errors(data, path="/rule"):
     if isinstance(value, dict):
         errors.extend(shape_errors(value, {"field"}, value_path))
         other = value.get("field")
-        if not isinstance(other, str) or other not in FIELDS:
+        if not isinstance(other, str) or other not in ALL_FIELDS:
             errors.append(issue("unsupported_field", value_path + "/field", "比較欄位不在白名單。"))
-        elif FIELDS[other] != kind:
-            errors.append(issue("incompatible_field", value_path + "/field", "比較的兩個欄位必須具有相同資料型態。"))
+        elif not compatible_field(field, other):
+            errors.append(issue("incompatible_field", value_path + "/field", "比較欄位的資料型態與單位必須相容。"))
         if op == "between":
             errors.append(issue("invalid_range", value_path, "between 必須使用兩個數字，不能使用欄位參照。"))
         return errors

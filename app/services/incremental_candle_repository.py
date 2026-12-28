@@ -18,13 +18,14 @@ from app.services.backfill_data_failures import BackfillDataFailures
 from app.services.empty_history_review import EmptyHistoryReviewRepository
 from app.services.candle_validation import CandleDataError, validate_candle_volumes
 from app.services.history_exclusions import excluded_periods
+from app.services.daily_source_reuse import DailySourceReuse
 from app.services.listing_history import ListingHistoryRepository, listing_floor
 from app.services.instrument_lifecycle import InstrumentLifecycleRepository, blocked_reason
 from app.services.trade_activity import TradeActivityRepository
 from app.services.mysql_instrument_repository import MySQLCandleRepository as LegacyRepository, MySQLRepositoryError
 
 
-class MySQLCandleRepository(InstrumentLifecycleRepository, TradeActivityRepository, ListingHistoryRepository, DayIntegrityRepository, BackfillDataFailures, EmptyHistoryReviewRepository, BatchCandlePlanning, LegacyRepository):
+class MySQLCandleRepository(DailySourceReuse, InstrumentLifecycleRepository, TradeActivityRepository, ListingHistoryRepository, DayIntegrityRepository, BackfillDataFailures, EmptyHistoryReviewRepository, BatchCandlePlanning, LegacyRepository):
     @staticmethod
     def _fetch_duration_seconds(started_at, completed_at, attempt_count):
         # started_at is reset on retry/resume. Without a complete attempt
@@ -250,7 +251,7 @@ class MySQLCandleRepository(InstrumentLifecycleRepository, TradeActivityReposito
         """Durably save each native response before allowing worker recycling.
 
         The aggregate job's cursor/count do NOT move yet. An interrupted
-        aggregate window can safely re-query its durable daily inputs.
+        aggregate window can safely reuse its verified, committed daily inputs.
         """
         table = self._validate_table_name(job["candle_table"])
         now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -261,6 +262,7 @@ class MySQLCandleRepository(InstrumentLifecycleRepository, TradeActivityReposito
             if owner is None or owner[0] != job["owner_token"]:
                 raise MySQLRepositoryError("工作擁有者已變更，未寫入彙整來源日 K")
             self._write_rows(cursor, table, dict(job, interval_code="day", candle_source="capital_history"), candles, now)
+            self._record_daily_source(cursor, job, candles, now)
 
     def _write_daily_aggregates(self, cursor, table, job, candles, now):
         from app.services.daily_candle_aggregation import aggregate_source, COMPLETE_SOURCE, PARTIAL_SOURCE
@@ -327,6 +329,8 @@ class MySQLCandleRepository(InstrumentLifecycleRepository, TradeActivityReposito
                 self._write_daily_aggregates(cursor,table,job,candles,now)
             else:
                 self._write_rows(cursor,table,job,candles,now)
+                if job["interval_code"] == "day" and job["mode"] == "refresh" and not skip_source:
+                    self._record_daily_source(cursor, job, candles, now)
             for rule in exclusions:
                 cursor.execute("INSERT INTO candle_backfill_skips(job_table,job_id,start_date,end_date,source,observed_on) "
                     "VALUES(%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE source=VALUES(source),observed_on=VALUES(observed_on)",

@@ -13,6 +13,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from app.services.process_memory import current_process_memory, memory_limit_mb, memory_status
+from app.services.backfill_control_storage import progress_snapshot, update_progress
 
 logger = logging.getLogger(__name__)
 _PROCESS_INSTANCE = uuid.uuid4().hex
@@ -34,7 +35,7 @@ class BackfillMemoryGuard:
         self.control, self.cache = control, cache
         self.provider = provider or current_process_memory
         self.warning, self.stop, self.resume = limits()
-        saved = control.snapshot()
+        saved = progress_snapshot(control)
         same_process = saved.get("memory_process_instance") == _PROCESS_INSTANCE
         gc_time = saved.get("memory_gc_monotonic")
         self.last_gc = float(gc_time) if same_process and gc_time is not None else float("-inf")
@@ -68,7 +69,7 @@ class BackfillMemoryGuard:
                       gc=collected)
         self.last_value = value
         self.samples = [*self.samples[-31:], sample]
-        self.control.update(memory_private_mb=memory.private_usage_mb,
+        update_progress(self.control, memory_private_mb=memory.private_usage_mb,
                             memory_working_set_mb=memory.working_set_mb, memory_state=state,
                             memory_stage=stage, memory_samples=self.samples,
                             memory_warning_mb=self.warning, memory_stop_mb=self.stop,
@@ -82,7 +83,7 @@ class BackfillMemoryGuard:
             # per-stock tax. Recovery still requires the low-water mark.
             time.sleep(min(5,memory_limit_mb("API_MEMORY_STAGE_DELAY_SECONDS",1)))
             self.last_throttle = now
-            self.control.update(memory_throttle_monotonic=now)
+            update_progress(self.control, memory_throttle_monotonic=now)
         return state == "backfill_stopped"
 
     def require(self, stage):
@@ -106,7 +107,7 @@ def memory_resume_ready(control, now=None, memory=None):
     mark. A new process starts a NEW observation period, not an old timer.
     Unavailable memory measurements fail closed for a saved memory pause.
     """
-    state = control.snapshot()
+    state = progress_snapshot(control)
     if state.get("pause_kind") != "memory":
         return True
     now = now or datetime.now(timezone.utc)
@@ -134,5 +135,5 @@ def memory_resume_ready(control, now=None, memory=None):
     ready = since is not None and (now-since).total_seconds() >= stable and (retry is None or now >= retry)
     updates.update(memory_resume_below_since=since.isoformat() if since else None,
                    memory_observer_pid=os.getpid(),memory_observer_instance=_PROCESS_INSTANCE,memory_resume_ready=ready)
-    control.update(**updates)
+    update_progress(control, **updates)
     return ready

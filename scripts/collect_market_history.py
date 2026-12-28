@@ -20,6 +20,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+try:
+    from scripts.market_data_financial import financial_schema, financial_unit
+except ModuleNotFoundError:
+    # Retain the documented direct script entry point as well as python -m.
+    from market_data_financial import financial_schema, financial_unit
+
 PROJECT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = PROJECT / 'tests' / 'output' / 'history_20261105'
 TAIPEI = timezone(timedelta(hours=8))
@@ -422,13 +428,12 @@ def normalize_html(job,result,parser):
         for table in parser.tables:
             if not table:continue
             header=table[0]
-            if job.dataset=='income':
-                wanted={'公司代號','公司名稱','營業收入','營業毛利（毛損）','基本每股盈餘（元）'}
-            else:
-                wanted={'公司代號','公司名稱','流動資產','資產總計','權益總計','保留盈餘','歸屬於母公司業主之權益合計'}
-            if not wanted<=set(header):continue
+            schema = financial_schema(job.dataset, header)
+            if schema != (job.segment or 'ci'):continue
+            # An empty official header is retained by ordinal, without inventing a unit.
+            header = [label or f'未命名欄位（原始第{i+1}欄）' for i,label in enumerate(header)]
             if len(set(header))!=len(header):raise ValueError('duplicate_financial_header')
-            for field in header[2:]:units[field]='shares' if '股數' in field else 'TWD/share' if '每股' in field else 'TWD_thousand'
+            for field, original in zip(header[2:], table[0][2:]):units[field]=financial_unit(original)
             for row in table[1:]:
                 if not row or not SECURITY_CODE.fullmatch(row[0]):continue
                 if len(row)!=len(header):raise ValueError('financial_row_width_mismatch')
@@ -439,6 +444,7 @@ def normalize_html(job,result,parser):
         result['fiscal_year']=year;result['fiscal_quarter']=quarter
         result['latest_quarter_partial']=job.period=='2026-Q3'
         result['source_fields']={k:{'label':k} for k in units}
+        result['industry_schema']=job.segment or 'ci'
     elif job.dataset=='revenue':
         year,month=map(int,job.period.split('-'))
         if not re.search(fr'{year-1911}\s*年\s*0?{month}\s*月',plain):raise ValueError('revenue_month_label_mismatch')
@@ -455,7 +461,7 @@ def normalize_html(job,result,parser):
         units={k:'percent' if k.endswith('percent') else 'TWD_thousand' for k in names}
         result['period_provenance']='archive filename + response ROC year/month heading'
         result['value_basis']='monthly; year_to_date fields separately identified'
-    if not records:raise ValueError('no_general_industry_or_revenue_records')
+    if not records:raise ValueError('no_matching_industry_or_revenue_records')
     if len({r['stock_code'] for r in records})!=len(records):raise ValueError('duplicate_stock_codes')
     result.update(status='verified',reason=None,records=records,record_count=len(records),units=units)
 

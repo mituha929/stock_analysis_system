@@ -22,6 +22,9 @@ GROUPS = {
     "financial": {"income", "balance"},
 }
 TRANSIENT_ERRORS = {"URLError", "TimeoutError", "OSError", "ConnectionResetError"}
+TWSE_MARKET_INSTITUTIONS = (
+    "自營商(自行買賣)", "自營商(避險)", "投信", "外資及陸資(不含外資自營商)", "外資自營商", "合計",
+)
 
 
 def source_id(job):
@@ -37,12 +40,17 @@ def trading_days(calendar, end, count):
     if not first <= end <= date.fromisoformat(calendar["range_end"]):
         raise ValueError("trading_calendar_coverage_required")
     closed = set(calendar["closed_dates"])
+    special_open = {row["date"] for row in calendar.get("records", ()) if not row["is_closed"]}
+    unknown = {row["date"] for row in calendar.get("review_required_records", ())}
     days = []
     while len(days) < count:
         if end < first:
             raise ValueError("trading_calendar_coverage_required")
-        if end.weekday() < 5 and end.isoformat() not in closed:
-            days.append(end.isoformat())
+        label = end.isoformat()
+        if label not in closed and (end.weekday() < 5 or label in special_open):
+            if label in unknown or (end.year in calendar.get("missing_years", ()) and label not in special_open):
+                raise ValueError("trading_calendar_coverage_required")
+            days.append(label)
         end -= timedelta(days=1)
     return days
 
@@ -81,7 +89,7 @@ def schedule_plan(now, calendar, groups, *, include_board=True):
     due, deferred = [], []
     if now.minute >= 15:
         return due, deferred
-    if "daily" in groups and hour in (9, 18, 20, 22) and day.weekday() < 5:
+    if "daily" in groups and hour in (9, 18, 20, 22):
         try:
             today = trading_days(calendar, day, 1)[0]
             if today == day.isoformat():
@@ -166,7 +174,7 @@ def backfill_done(status):
     return status is not None and (status[2] is not None or status[0] in {"archived", "unchanged"})
 
 
-def scheduled_page(plan, progress, now, limit):
+def scheduled_page(plan, progress, now, limit, *, accept_partial=False):
     due = []
     for job, refresh in plan:
         status = progress.get(job.key)
@@ -175,6 +183,8 @@ def scheduled_page(plan, progress, now, limit):
             if attempted.astimezone(TAIPEI).strftime("%Y-%m-%dT%H") == now.astimezone(TAIPEI).strftime("%Y-%m-%dT%H"):
                 continue
             if status[3] and not refresh:
+                continue
+            if accept_partial and status[2] and status[0] in {"promoted", "unchanged"} and not refresh:
                 continue
         due.append(job)
     return due[:limit]
@@ -220,7 +230,7 @@ def fetch_report(reader, job, *, live=False, sleep=time.sleep):
     return source, raw, attempts
 
 
-def run_jobs(store, reader, jobs, *, live=False, approved=(), coverage=None):
+def run_jobs(store, reader, jobs, *, live=False, approved=(), coverage=None, accept_partial=False):
     run_id = str(uuid4())
     results = []
     started = utc_now()
@@ -231,6 +241,8 @@ def run_jobs(store, reader, jobs, *, live=False, approved=(), coverage=None):
             if live and result["source_id"] not in approved:
                 raise ValueError("source_use_not_approved")
             constituents = False
+            if expected is None and job.dataset == "institutional_market" and job.market == "TWSE":
+                expected = TWSE_MARKET_INSTITUTIONS
             if job.dataset == "margin_market":
                 if job.market == "TWSE":
                     expected = ("financing_lots", "short_lots", "financing_amount")
@@ -241,7 +253,7 @@ def run_jobs(store, reader, jobs, *, live=False, approved=(), coverage=None):
                 else:
                     expected = (coverage or {}).get(f"margin_TPEx_{job.period}")
                     constituents = True
-            if live and expected is None:
+            if live and expected is None and not accept_partial:
                 raise ValueError("coverage_unverified")
             source, raw, attempts = fetch_report(reader, job, live=live)
             result.update(http_status=source.get("http_status"), attempts=attempts, raw_sha256=source.get("sha256"))

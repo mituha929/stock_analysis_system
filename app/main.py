@@ -19,19 +19,22 @@ from app.api.ai_rules import router as ai_rules_router
 from app.api.stock_profiles import router as stock_profiles_router
 from app.api.external_market_quotes import router as external_market_quotes_router
 from app.api.market_data import enabled as market_data_enabled, router as market_data_router
+from app.api.market_data_p6 import router as market_data_p6_router
 from app.api.dashboard_market_data import router as dashboard_market_data_router
 from app.services.external_market_quote_scheduler import ExternalMarketQuoteScheduler
 from app.services.us_stock_daily_scheduler import USStockDailyScheduler
 from app.services.stock_master_scheduler import WeeklyStockMasterScheduler
-from app.services.saved_screener_store import SavedScreenerStore
+from app.services.saved_screener_store import SavedScreenerStore, StrategyDatabase
 from app.services.alert_service import AlertService
 from app.services.alert_observation import observe_alert
+from app.services.v3_alert_handoff import legacy_alerts_retired
 from app.services.capital_worker_service import CapitalWorkerService as CapitalQuoteService
 from app.services.quote_cache import QuoteCache
 from app.services.backfill_scheduler import DailyBackfillConfig, DailyBackfillScheduler
 from app.services.backfill_control import BackfillControl, BackfillRecovery
 from app.services.capital_history_service import configured_history_limits
 from app.services.taiwan_market_indices import IndexSnapshots
+from app.services.dashboard_access import CloudflareAccessMiddleware
 from app.api.routes import _resume_saved_backfill
 
 load_dotenv()
@@ -45,7 +48,7 @@ async def lifespan(app: FastAPI):
     # Route-level queue for all operations that can invoke the native DLL.
     # This intentionally belongs to the active event loop, not a module global.
     app.state.capital_dll_async_lock = asyncio.Lock()
-    alert_path = os.getenv("CAPITAL_ALERT_DB", str(Path(__file__).resolve().parent.parent / "data" / "alerts.sqlite3"))
+    alert_path = os.getenv("CAPITAL_ALERT_DB") or Path(__file__).resolve().parent.parent / "data" / "alerts.sqlite3"
     alerts = None
     backfill_scheduler = None
     recovery = None
@@ -59,10 +62,12 @@ async def lifespan(app: FastAPI):
             maintenance_callback=lambda config: run_scheduled_day_integrity(app.state.capital_service, config),
         )
         app.state.backfill_scheduler = backfill_scheduler
-        alerts = AlertService(alert_path, lambda alert: observe_alert(alert, app.state.capital_service, alerts.clock()))
+        app.state.alerts_moved = legacy_alerts_retired(alert_path)
+        if not app.state.alerts_moved:
+            alerts = AlertService(alert_path, lambda alert: observe_alert(alert, app.state.capital_service, alerts.clock()))
+            alerts.start()
         app.state.alert_service = alerts
-        app.state.saved_screener_store = SavedScreenerStore(alerts)
-        alerts.start()
+        app.state.saved_screener_store = SavedScreenerStore(alerts or StrategyDatabase(alert_path))
         backfill_scheduler.start()
         stock_master_scheduler = WeeklyStockMasterScheduler()
         app.state.stock_master_scheduler = stock_master_scheduler
@@ -101,6 +106,7 @@ app = FastAPI(
 
 origins = [item.strip() for item in os.getenv("CAPITAL_CORS_ORIGINS", "").split(",") if item.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CloudflareAccessMiddleware)
 app.include_router(router)
 app.include_router(rules_router)
 app.include_router(alerts_router)
@@ -111,6 +117,7 @@ app.include_router(ai_rules_router)
 app.include_router(external_market_quotes_router)
 if market_data_enabled():
     app.include_router(market_data_router)
+    app.include_router(market_data_p6_router)
 app.include_router(dashboard_market_data_router)
 app.include_router(stock_profiles_router, prefix="/api")
 app.include_router(stock_profiles_router, prefix="/api/v1", include_in_schema=False)

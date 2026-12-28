@@ -14,7 +14,7 @@ def candle_epoch(value):
     return value.timestamp()
 
 
-def observe_alert(alert, capital, now):
+def observe_alert(alert, capital, now, *, quote_reader=None):
     config = AlertCreate.model_validate(alert["config"])
     if config.source == "mysql":
         result = analysis(config.symbol, history_interval=config.history_interval, candle_table=config.candle_table)
@@ -22,9 +22,11 @@ def observe_alert(alert, capital, now):
         evaluated = evaluate(config.rule, current, previous)
         evaluated["warnings"] = [*result.warnings, "使用已儲存 K 線，未驗證新鮮度或是否收盤。"]
         return {"data_at": candle_epoch(result.latest_candle_at), "result": evaluated}
-    if not capital.quote_ready:
-        raise ValueError("群益報價尚未就緒；請先登入並訂閱此自選股")
-    quote = capital.cache.get_quote(config.symbol)
+    if quote_reader is None:
+        if not capital.quote_ready:
+            raise ValueError("群益報價尚未就緒；請先登入並訂閱此自選股")
+        quote_reader = capital.cache.get_quote
+    quote = quote_reader(config.symbol)
     if quote is None or not number(quote.price):
         raise ValueError("尚無可用報價；請確認已訂閱此自選股")
     stamp = quote.updated_at

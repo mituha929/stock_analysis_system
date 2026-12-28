@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS market_data_margin_stock_daily (
 
 CREATE TABLE IF NOT EXISTS market_data_margin_market_daily (
     report_key VARCHAR(96) NOT NULL,
-    revision INTEGER NOT NULL,
+    revision BIGINT NOT NULL,
     measure VARCHAR(32) NOT NULL,
     balance_unit VARCHAR(20) NOT NULL,
     previous_balance DECIMAL(38,12) NULL,

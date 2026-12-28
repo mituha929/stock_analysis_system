@@ -18,6 +18,7 @@ from pathlib import Path
 
 from app.services.capital_process_lock import CapitalProcessLock, CapitalProcessLockError
 from app.services.backfill_memory import memory_resume_ready
+from app.services.backfill_control_storage import progress_snapshot, read_control, write_control, write_progress
 
 
 class BackfillControl:
@@ -43,38 +44,51 @@ class BackfillControl:
             connection.close()
 
     def snapshot(self) -> dict:
+        return self._snapshot(include_plans=True)
+
+    def progress_snapshot(self) -> dict:
+        return self._snapshot(include_plans=False)
+
+    def _snapshot(self, *, include_plans: bool) -> dict:
         if not self.path.exists():
             with self.connection():
                 pass
         # Polling must not execute CREATE/INSERT or compete for a writer lock.
         connection = sqlite3.connect(self.path.resolve().as_uri()+"?mode=ro",uri=True,timeout=5)
         try:
-            row = connection.execute("SELECT payload FROM control WHERE id=1").fetchone()
-            result = json.loads(row[0]) if row else {}
+            connection.execute("BEGIN")
+            result = read_control(connection, include_plans=include_plans)
         except sqlite3.OperationalError as error:
             if "no such table: control" not in str(error):
                 raise
             # Another first-time caller may have created the empty file but
             # not yet committed its initial table.
+            connection.rollback()
             with self.connection() as initialized:
-                result = json.loads(initialized.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+                initialized.execute("BEGIN")
+                result = read_control(initialized, include_plans=include_plans)
         finally:
             connection.close()
         result.setdefault("pause_requested", False)
         return result
 
+    def update_progress(self, **values) -> dict:
+        with self.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            return write_progress(connection, values)
+
     def update(self, **values) -> dict:
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            result = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            result = read_control(connection)
             result.update(values, updated_at=datetime.now(timezone.utc).isoformat())
-            connection.execute("UPDATE control SET payload=? WHERE id=1", (json.dumps(result, ensure_ascii=False, default=str),))
+            write_control(connection, result)
         return result
 
     def pause(self, value: bool) -> dict:
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             priority = state.get("scheduled_daily_priority") or {}
             if priority.get("phase") == "waiting_stop" and value:
                 priority.update(phase="cancelled", message="使用者要求暫停；取消本次排程切換")
@@ -89,36 +103,48 @@ class BackfillControl:
                     takeover.update(phase="cancelled", state="cancelled", message="使用者要求暫停，已取消每日切換")
                 state["manual_daily_run"] = takeover
             state.update(pause_requested=value,updated_at=datetime.now(timezone.utc).isoformat())
-            connection.execute("UPDATE control SET payload=? WHERE id=1",(json.dumps(state,ensure_ascii=False,default=str),))
+            write_control(connection, state)
             return state
 
     def request_scheduled_priority(self, settings):
         """Let a due daily round preempt resumable collection at a safe boundary."""
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             previous = state.get("scheduled_daily_priority") or {}
-            if previous.get("phase") in {"waiting_stop", "ready", "running"}:
-                return state, False
-            if (state.get("pause_requested") or state.get("pause_kind") in {"memory", "database", "manual"}
+            active = previous.get("phase") in {"waiting_stop", "ready", "running"}
+            switching = previous.get("phase") in {"waiting_stop", "ready"}
+            if active:
+                incoming = settings.get("as_of_date")
+                existing = (previous.get("settings") or {}).get("as_of_date")
+                # Never let an old callback replace a newer request. Unknown
+                # legacy dates require review rather than a guessed ordering.
+                if not incoming or not existing or date.fromisoformat(incoming) <= date.fromisoformat(existing):
+                    return state, False
+            if ((state.get("pause_requested") and previous.get("phase") != "waiting_stop")
+                    or state.get("pause_kind") in {"memory", "database"}
+                    or (state.get("pause_kind") == "manual" and not switching)
                     or (state.get("manual_daily_run") or {}).get("phase") in {"waiting_stop", "parking", "ready"}
-                    or not state.get("plans") or state.get("preparation_pending")
+                    or (not state.get("plans") and not active) or state.get("preparation_pending")
                     or state.get("preparation_complete") is False
-                    or state.get("state") not in {"running", "waiting_backfill", "queued", "planning", "waiting_connection"}):
+                    or (state.get("state") not in {"running", "waiting_backfill", "queued", "planning", "waiting_connection"} and not switching)):
                 return state, False
             now = datetime.now(timezone.utc).isoformat()
             state.update(pause_requested=True, scheduled_daily_priority=dict(
                 id=uuid.uuid4().hex, phase="waiting_stop", state="waiting_stop",
                 settings=settings, requested_at=now,
+                inherited_plans=(previous.get("old_plans") or previous.get("inherited_plans") or []) if active or previous.get("phase") in {"failed", "cancelled"} else [],
+                inherited_manual_run=previous.get("old_manual_run", False) if active else state.get("manual_run", False),
+                replaces_id=previous.get("id") if active else None,
                 message="每日排程已要求安全暫停目前抓取，等待目前區間寫入"), updated_at=now)
-            connection.execute("UPDATE control SET payload=? WHERE id=1", (json.dumps(state, ensure_ascii=False, default=str),))
+            write_control(connection, state)
             return state, True
 
     def start_scheduled_priority(self, token):
         """Persist the interrupted scope before switching; MySQL jobs remain intact."""
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             task = state.get("scheduled_daily_priority") or {}
             if task.get("id") != token or task.get("phase") != "waiting_stop":
                 return False
@@ -126,22 +152,29 @@ class BackfillControl:
                 task.update(phase="failed", state="error", message="目前區間保存失敗，保留原工作")
                 state["scheduled_daily_priority"] = task
             else:
-                task.update(phase="ready", state="ready", old_plans=state.get("plans") or [],
+                # Flat backlog: include the interrupted daily scope and its
+                # older scopes without nesting/restoring the same group twice.
+                merged = {}
+                for plan in [*(task.get("inherited_plans") or []), *(state.get("plans") or [])]:
+                    key = tuple(str(plan.get(k)) for k in ("run_id", "market_no", "interval", "job_table", "start_date", "end_date"))
+                    merged[key] = plan
+                task.update(phase="ready", state="ready", old_plans=list(merged.values()),
                             old_pending_schedule=state.get("pending_schedule"),
-                            old_manual_run=state.get("manual_run", False),
+                            old_manual_run=task.get("inherited_manual_run", state.get("manual_run", False)),
                             message="原抓取工作與斷點已保留，正在執行每日更新")
+                task.pop("inherited_plans", None)
                 state.update(scheduled_daily_priority=task, plans=[], pending_schedule=None,
                              pause_requested=False, pause_kind=None, pause_reason=None,
                              state="idle", normal_round_complete=True, resume_pending=False)
             state["updated_at"] = datetime.now(timezone.utc).isoformat()
-            connection.execute("UPDATE control SET payload=? WHERE id=1", (json.dumps(state, ensure_ascii=False, default=str),))
+            write_control(connection, state)
             return task.get("phase") == "ready"
 
     def start_scheduled_daily(self, token, pending_schedule):
         """Persist the daily run before any work so startup can resume it."""
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             task = state.get("scheduled_daily_priority") or {}
             if task.get("id") != token or task.get("phase") != "ready" or state.get("pause_requested"):
                 return False
@@ -149,20 +182,20 @@ class BackfillControl:
             state.update(scheduled_daily_priority=task, pending_schedule=pending_schedule,
                          source="api", manual_run=False, state="running", stage="syncing_board_instruments",
                          updated_at=datetime.now(timezone.utc).isoformat())
-            connection.execute("UPDATE control SET payload=? WHERE id=1", (json.dumps(state, ensure_ascii=False, default=str),))
+            write_control(connection, state)
             return True
 
     def finish_scheduled_priority(self, token):
         """Restore both the old slow scope and any daily work still deferred."""
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             task = state.get("scheduled_daily_priority") or {}
             if (task.get("id") != token or task.get("phase") != "running"
                     or state.get("pause_requested") or not state.get("normal_round_complete")
                     or state.get("state") not in {"completed", "waiting_backfill", "waiting_review"}):
                 return False
-            old_plans = task.get("old_plans") or []
+            old_plans = task.pop("old_plans", []) or []
             # Keep the exact historical range when resuming on a later day.
             for plan in old_plans:
                 if plan.get("end_date") and plan.get("planned_on"):
@@ -173,14 +206,14 @@ class BackfillControl:
                          state="waiting_backfill", source="api", manual_run=bool(task.get("old_manual_run")),
                          pause_kind=None, pause_reason="每日更新正常輪完成；慢速補齊保留斷點等待續跑",
                          updated_at=datetime.now(timezone.utc).isoformat())
-            connection.execute("UPDATE control SET payload=? WHERE id=1", (json.dumps(state, ensure_ascii=False, default=str),))
+            write_control(connection, state)
             return True
 
     def request_manual_daily(self, token, settings):
         """Atomically request a safe stop before replacing the active queue."""
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             if (state.get("scheduled_daily_priority") or {}).get("phase") in {"waiting_stop", "ready", "running"}:
                 raise RuntimeError("排程每日更新正在優先切換或執行；請等待完成後再手動啟動")
             previous = state.get("manual_daily_run") or {}
@@ -204,28 +237,28 @@ class BackfillControl:
                 requested_on=requested_on, replaces_request_id=previous.get("id"),
                 original_state=state.get("state"),original_pause_kind=state.get("pause_kind"),
                 message="已請求安全暫停，等待目前區間保存並釋放工作鎖"),updated_at=now)
-            connection.execute("UPDATE control SET payload=? WHERE id=1",(json.dumps(state,ensure_ascii=False,default=str),))
+            write_control(connection, state)
             return state, True
 
     def update_manual_daily(self, token, allowed_phases, **values):
         """Compare-and-update a transition without undoing a user's pause."""
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             takeover = state.get("manual_daily_run") or {}
             if takeover.get("id") != token or takeover.get("phase") not in allowed_phases:
                 return False
             now = datetime.now(timezone.utc).isoformat()
             takeover.update(values,updated_at=now)
             state.update(manual_daily_run=takeover,updated_at=now)
-            connection.execute("UPDATE control SET payload=? WHERE id=1",(json.dumps(state,ensure_ascii=False,default=str),))
+            write_control(connection, state)
             return True
 
     def finish_manual_daily_parking(self, token, archived_count):
         """Archive the old scope and switch the active queue in one SQLite transaction."""
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             takeover = state.get("manual_daily_run") or {}
             if takeover.get("id") != token or takeover.get("phase") != "parking":
                 raise RuntimeError("每日切換已取消或識別變更；保留原計畫")
@@ -246,14 +279,14 @@ class BackfillControl:
                          pause_requested=stopped,pause_kind="manual" if stopped else None,
                          pause_reason="使用者要求暫停" if stopped else None,normal_round_complete=True,
                          manual_daily_run=takeover,updated_at=now)
-            connection.execute("UPDATE control SET payload=? WHERE id=1",(json.dumps(state,ensure_ascii=False,default=str),))
+            write_control(connection, state)
             return state
 
     def start_manual_daily(self, token, pending_schedule):
         """Atomically persist the new daily run and its crash-recovery phase."""
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             task = state.get("manual_daily_run") or {}
             if task.get("id") != token or task.get("phase") != "ready" or state.get("pause_requested"):
                 return False
@@ -261,7 +294,7 @@ class BackfillControl:
             task.update(phase="running",state="running",message="正在同步商品並執行每日更新",updated_at=now)
             state.update(source="api",manual_run=True,state="running",stage="syncing_board_instruments",
                          pause_reason=None,pending_schedule=pending_schedule,manual_daily_run=task,updated_at=now)
-            connection.execute("UPDATE control SET payload=? WHERE id=1",(json.dumps(state,ensure_ascii=False,default=str),))
+            write_control(connection, state)
             return True
 
     def save_prepared_plans(self, plans):
@@ -272,7 +305,7 @@ class BackfillControl:
         """
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             merged = {(p["market_no"],p["interval"]):p for p in state.get("plans",[])}
             merged.update({(p["market_no"],p["interval"]):p for p in plans})
             memory_paused = state.get("pause_kind") == "memory"
@@ -285,20 +318,20 @@ class BackfillControl:
                          deferred=0,next_retry_at=None,current_market=None,current_interval=None,
                          current_target_bars=None,current_requery=False,group_plan=None,
                          updated_at=datetime.now(timezone.utc).isoformat())
-            connection.execute("UPDATE control SET payload=? WHERE id=1",(json.dumps(state,ensure_ascii=False,default=str),))
+            write_control(connection, state)
         return state
 
     def request_resume(self, scope, target_bars, target_source="override"):
         """Persist one resume request; concurrent clicks cannot queue duplicates."""
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             if state.get("resume_pending") and not state.get("pause_requested"):
                 return state, False
             state.update(source="api",state="queued",stage="queued",pause_requested=False,
                 pause_kind=None,pause_reason=None,resume_pending=True,resume_token=uuid.uuid4().hex,
                 resume_scope=scope,target_bars=target_bars,resume_target_source=target_source,updated_at=datetime.now(timezone.utc).isoformat())
-            connection.execute("UPDATE control SET payload=? WHERE id=1",(json.dumps(state,ensure_ascii=False,default=str),))
+            write_control(connection, state)
         return state, True
 
     def acquire_worker(self):
@@ -315,7 +348,7 @@ class BackfillControl:
         """Publish all groups together; never unpause a concurrent user pause."""
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = json.loads(connection.execute("SELECT payload FROM control WHERE id=1").fetchone()[0])
+            state = read_control(connection)
             if state.get("regrab_token") != token:
                 raise RuntimeError("完整重抓準備識別已變更；不啟動舊工作")
             paused = bool(state.get("pause_requested"))
@@ -330,7 +363,7 @@ class BackfillControl:
                 processed=0,completed=0,insufficient_history=0,failed=0,windows=0,deferred=0,
                 next_retry_at=None,queued_jobs=sum(int(p.get("planned_jobs") or 0) for p in plans),
                 updated_at=datetime.now(timezone.utc).isoformat())
-            connection.execute("UPDATE control SET payload=? WHERE id=1",(json.dumps(state,ensure_ascii=False,default=str),))
+            write_control(connection, state)
         return state
 
     def saved_plans(self) -> list[dict]:
@@ -392,14 +425,14 @@ class BackfillRecovery:
             try:
                 self.cache.prune_historical()
                 control = BackfillControl()
-                state = control.snapshot()
+                state = progress_snapshot(control)
                 # Memory observation is passive: keep its low-water timer and
                 # telemetry current even on holidays, offline or manually
                 # paused. Do not confuse readiness with permission to execute.
                 # This API thread must not measure a CLI process on its behalf.
                 memory_ready = memory_resume_ready(control) if state.get("source") == "api" else True
                 # The observer (or a concurrent pause) may have updated state.
-                state = control.snapshot()
+                state = progress_snapshot(control)
                 takeover = state.get("manual_daily_run") or {}
                 if takeover.get("phase") in {"waiting_stop", "parking", "ready"}:
                     # The requested switch owns its own pause and retry gates.

@@ -2,6 +2,7 @@
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const standaloneMode = document.body.dataset.v3Mode === "standalone";
 const state = { fields: [], alerts: [], notifications: [], screeners: [], deleteId: null };
 let desktopBusy = false;
 
@@ -509,9 +510,8 @@ function updateUniverseForm() {
 }
 
 async function refreshOverview() {
-  const results = await Promise.allSettled([
-    api("/api/v1/health"), loadFields(false), loadAlerts(true), loadNotifications(true), loadSaved(true),
-  ]);
+  const tasks = [api("/api/v1/health"), loadFields(false), loadSaved(true), loadAlerts(true), loadNotifications(true)];
+  const results = await Promise.allSettled(tasks);
   const health = results[0];
   const online = health.status === "fulfilled";
   $("#api-dot").className = `dot ${online ? "ok" : "error"}`;
@@ -542,8 +542,12 @@ function bindEvents() {
 function init() {
   const initial = PRESETS.price_ma20;
   $("#rule-json").value = formatJSON(initial); $("#alert-rule-json").value = formatJSON(initial); $("#screen-rule-json").value = formatJSON(initial);
-  bindEvents(); updateUniverseForm(); renderActivity(); updateDesktopStatus(); showView(location.hash.slice(1) || "overview", false); window.addEventListener("hashchange", () => showView(location.hash.slice(1), false)); refreshOverview();
+  if (standaloneMode) {
+    $$('[data-v1-link]').forEach(link => { link.href = new URL(link.getAttribute("href"), "http://127.0.0.1:8000"); });
+  }
+  updateDesktopStatus();
   setInterval(() => { const active = $(".view.active")?.dataset.page; if (active === "notifications" || active === "overview") loadNotifications(true); }, 5000);
+  bindEvents(); updateUniverseForm(); renderActivity(); showView(location.hash.slice(1) || "overview", false); window.addEventListener("hashchange", () => showView(location.hash.slice(1), false)); refreshOverview();
 }
 
 document.addEventListener("DOMContentLoaded", init);

@@ -6,6 +6,7 @@ from app.schemas.screener import ScreenerRequest
 from app.services.screener_repository import ScreenerRepository
 from app.services.screener_service import screen
 from app.services.mysql_instrument_repository import MySQLRepositoryError
+from app.services.v3_watchlist import resolve_watchlist
 
 router = APIRouter(prefix="/api/v1/screener", tags=["V3 選股與排序"])
 scan_lock = Lock()
@@ -18,10 +19,7 @@ def run_screener(payload: ScreenerRequest, request: Request):
     try:
         watchlist = None
         if payload.universe.kind == "watchlist":
-            capital = getattr(request.app.state, "capital_service", None)
-            if capital is None:
-                raise HTTPException(503, "自選股服務尚未啟動")
-            watchlist = capital.watchlist()
+            watchlist = resolve_watchlist(request)
         with ScreenerRepository() as repository:
             return screen(payload, repository, watchlist)
     except MySQLRepositoryError as exc:

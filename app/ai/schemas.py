@@ -2,7 +2,7 @@ from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
-from app.rules.fields import BOUNDS, FIELDS, TRENDS, field_operators
+from app.rules.fields import BOUNDS, MARKET_FIELDS, TRENDS, available_fields, compatible_field, field_operators
 from app.rules.schemas import Rule, RuleGroup, RuleTestRequest, StrictModel
 
 
@@ -67,17 +67,19 @@ class ValidateResponse(StrictModel):
     requires_confirmation: Literal[True] = True
 
 
-def generation_schema() -> dict:
+def generation_schema(market_data=False) -> dict:
     """Keep the model's grammar aligned with the existing registry and rule schema."""
     schema = RuleDraft.model_json_schema()
+    fields = available_fields(market_data)
     for name in ("Rule", "FieldReference"):
-        schema["$defs"][name]["properties"]["field"]["enum"] = list(FIELDS)
+        schema["$defs"][name]["properties"]["field"]["enum"] = list(fields)
     # Group identical constraints instead of duplicating a schema for every field.
     groups = {}
-    for name, kind in FIELDS.items():
-        groups.setdefault((kind, *BOUNDS.get(name, (None, None))), []).append(name)
+    for name, kind in fields.items():
+        unit = MARKET_FIELDS[name][2] if name in MARKET_FIELDS else None
+        groups.setdefault((kind, *BOUNDS.get(name, (None, None)), unit), []).append(name)
     alternatives = []
-    for (kind, lower, upper), names in groups.items():
+    for (kind, lower, upper, _unit), names in groups.items():
         literal = {"type": kind}
         if kind == "number":
             if lower is not None:
@@ -87,7 +89,7 @@ def generation_schema() -> dict:
         elif kind == "string":
             literal["enum"] = list(TRENDS)
         ref = {"type": "object", "required": ["field"], "additionalProperties": False,
-               "properties": {"field": {"type": "string", "enum": [n for n, t in FIELDS.items() if t == kind]}}}
+               "properties": {"field": {"type": "string", "enum": [n for n in fields if compatible_field(names[0], n)]}}}
         alternatives.append({"properties": {
             "field": {"enum": names},
             "operator": {"enum": [op for op in field_operators(names[0]) if op != "between"]},

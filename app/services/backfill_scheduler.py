@@ -191,6 +191,7 @@ class DailyBackfillScheduler:
         self._tick_lock = threading.Lock()
         self._ticks: set[threading.Thread] = set()
         self._last_attempted_date = None
+        self._retry_daily_date = None
         self._state = "disabled" if not config.enabled else "waiting"
         self._last_started_at: datetime | None = None
         self._last_finished_at: datetime | None = None
@@ -340,14 +341,17 @@ class DailyBackfillScheduler:
         """One bounded scheduling decision, independently testable without IO."""
         if not self.config.enabled:
             return
+        day = now.date()
+        if self._retry_daily_date and now < self._scheduled_for(day):
+            day = self._retry_daily_date
         if self._maintenance_retry_at and self._maintenance_retry_at.date() != now.date():
             # Do not carry a holiday retry into the next trading day's hours.
             self._maintenance_retry_at = None
         with self._tick_lock:
-            if (now < self._scheduled_for(now.date()) or self._last_attempted_date == now.date()
+            if (now < self._scheduled_for(day) or self._last_attempted_date == day
                     or (self._maintenance_retry_at and now < self._maintenance_retry_at)):
                 return
-            self._last_attempted_date = now.date()
+            self._last_attempted_date = day
             self._maintenance_retry_at = None
         maintenance = False
         with self._lock:
@@ -355,7 +359,7 @@ class DailyBackfillScheduler:
             self._last_started_at = now
             self._last_message = None
         try:
-            selected_intervals, cadence_reason, completed_periods = self._select_intervals(now.date())
+            selected_intervals, cadence_reason, completed_periods = self._select_intervals(day)
             if not selected_intervals:
                 maintenance = bool(self.maintenance_callback and 'day' in self.config.configured_intervals
                                    and integrity_schedule()[0])
@@ -366,7 +370,7 @@ class DailyBackfillScheduler:
                     state = "skipped"
                     message = f"{now.date().isoformat()} 為{cadence_reason}，今日不執行商品主檔與 K 線更新"
             else:
-                effective_config = replace(self.config, intervals=selected_intervals, as_of_date=now.date())
+                effective_config = replace(self.config, intervals=selected_intervals, as_of_date=day)
                 state, message = self.callback(effective_config)
                 message = f"排程類型：{cadence_reason}；執行週期：{','.join(selected_intervals)}；{message}"
                 if state == "completed" and completed_periods:
@@ -389,22 +393,26 @@ class DailyBackfillScheduler:
                     break
                 cause = cause.__cause__
         with self._lock:
-            if self._last_attempted_date == now.date():
+            if self._last_attempted_date == day:
                 self._state = state
                 self._last_finished_at = self._now()
                 self._last_message = message
         # An older, long-running callback must not overwrite the status or
         # retry schedule of a newer day's already-started tick.
-        if self._last_attempted_date != now.date():
+        if self._last_attempted_date != day:
             return
+        if state in {"waiting_connection", "waiting_database", "waiting_memory", "waiting_worker"}:
+            self._retry_daily_date = day
+        elif self._retry_daily_date == day:
+            self._retry_daily_date = None
         if maintenance and state == 'waiting_backfill':
             seconds = max(15, int(os.getenv('CAPITAL_DAY_GAP_RETRY_SECONDS', '900')))
             self._maintenance_retry_at = self._now()+timedelta(seconds=seconds)
-            if self._last_attempted_date == now.date():
+            if self._last_attempted_date == day:
                 self._last_attempted_date = None
         elif state in {"waiting_connection", "waiting_database", "waiting_memory", "waiting_worker"}:
             # Readiness only; login is always explicitly controlled by user.
-            if self._last_attempted_date == now.date():
+            if self._last_attempted_date == day:
                 self._last_attempted_date = None
 
     def _run(self) -> None:
@@ -414,7 +422,8 @@ class DailyBackfillScheduler:
             # A previous daily callback can still be processing slow recovery
             # tomorrow. Keep the clock alive so the next daily round can ask
             # that worker to stop at its committed boundary.
-            if (now >= self._scheduled_for(now.date()) and self._last_attempted_date != now.date()
+            due_day = self._retry_daily_date if self._retry_daily_date and now < self._scheduled_for(now.date()) else now.date()
+            if (now >= self._scheduled_for(due_day) and self._last_attempted_date != due_day
                     and (not self._maintenance_retry_at or now >= self._maintenance_retry_at)):
                 tick = threading.Thread(target=self._run_tick, args=(now,), name="daily-kline-tick", daemon=True)
                 with self._tick_lock:

@@ -1,5 +1,9 @@
 import json
+import sqlite3
+import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -15,15 +19,51 @@ class InvalidStoredStrategy(Exception):
     pass
 
 
+class StrategyDatabase:
+    """Standalone strategy storage without any alert scheduler."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.clock = time.time
+
+    @contextmanager
+    def connection(self):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            yield db
+
+
 class SavedScreenerStore:
-    """Store reusable configuration in the existing local SQLite database."""
-    def __init__(self, alerts):
-        self.database = alerts
-        with alerts.connection() as db:
+    """Store reusable configuration in local SQLite."""
+
+    @classmethod
+    def standalone(cls, path, legacy_path):
+        path, legacy_path = Path(path).resolve(), Path(legacy_path).resolve()
+        if path == legacy_path or (path.exists() and legacy_path.exists() and path.samefile(legacy_path)):
+            raise ValueError("V3 策略資料庫須與 8000 的提醒資料庫使用不同檔案")
+        return cls(StrategyDatabase(path), legacy_path=legacy_path)
+
+    def __init__(self, database, *, legacy_path=None):
+        self.database = database
+        with database.connection() as db:
+            should_import = False
+            if legacy_path is not None:
+                db.execute("BEGIN IMMEDIATE")
+                should_import = not self._has_strategy_table(db) and legacy_path.is_file()
             db.execute("""CREATE TABLE IF NOT EXISTS saved_screeners (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
                 configuration TEXT NOT NULL, revision INTEGER NOT NULL,
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+            if should_import:
+                with closing(sqlite3.connect(legacy_path.as_uri() + "?mode=ro", uri=True, timeout=10)) as source:
+                    if self._has_strategy_table(source):
+                        rows = source.execute("SELECT id,name,description,configuration,revision,created_at,updated_at "
+                                              "FROM saved_screeners").fetchall()
+                        db.executemany("INSERT INTO saved_screeners VALUES (?,?,?,?,?,?,?)", rows)
+
+    @staticmethod
+    def _has_strategy_table(db):
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='saved_screeners'").fetchone() is not None
 
     def _now(self):
         return datetime.fromtimestamp(self.database.clock(), timezone.utc).isoformat()

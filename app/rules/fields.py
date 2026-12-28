@@ -22,6 +22,24 @@ BOOLEANS = ("macd_golden_cross", "macd_death_cross", "kd_golden_cross", "kd_deat
 FIELDS = {name: "number" for name in (*SERIES, *SCORES, "price", "volume", "change_percent")}
 FIELDS.update({name: "boolean" for name in BOOLEANS})
 FIELDS["trend"] = "string"
+# Field -> dataset, source field and unit. Financial labels are exact official
+# labels and keep the distinction between year-to-date and period-end figures.
+MARKET_FIELDS = {
+    "foreign_net_shares": ("institutional_stock", "foreign_net_shares_excluding_foreign_dealers", "shares"),
+    "investment_trust_net_shares": ("institutional_stock", "investment_trust_net_shares", "shares"),
+    "dealer_net_shares": ("institutional_stock", "dealer_net_shares", "shares"),
+    "financing_balance_lots": ("margin", "financing_balance", "lots"),
+    "short_balance_lots": ("margin", "short_balance", "lots"),
+    "market_institutional_net_twd": ("institutional_market", "net_amount", "TWD"),
+    "market_financing_thousand_twd": ("margin_market", "balance", "TWD_thousand"),
+    "monthly_revenue_thousand_twd": ("revenue", "revenue", "TWD_thousand"),
+    "revenue_yoy_percent": ("revenue", "yoy_percent", "percent"),
+    "operating_revenue_ytd_thousand_twd": ("income", "營業收入", "TWD_thousand"),
+    "basic_eps_ytd": ("income", "基本每股盈餘（元）", "TWD/share"),
+    "total_assets_thousand_twd": ("balance", "資產總計", "TWD_thousand"),
+    "total_liabilities_thousand_twd": ("balance", "負債總計", "TWD_thousand"),
+}
+ALL_FIELDS = FIELDS | dict.fromkeys(MARKET_FIELDS, "number")
 TRENDS = ("strong_bullish", "bullish", "neutral", "bearish", "strong_bearish")
 OPERATORS = (">", ">=", "<", "<=", "==", "!=", "between", "cross_above", "cross_below")
 
@@ -35,11 +53,26 @@ BOUNDS.update({name: (0, None) for name in (
 
 
 def field_operators(name):
+    if name in MARKET_FIELDS:
+        return OPERATORS[:-2]
     return OPERATORS if FIELDS[name] == "number" else ("==", "!=")
 
 
-def field_metadata():
+def compatible_field(left, right):
+    if left in MARKET_FIELDS or right in MARKET_FIELDS:
+        return (left in MARKET_FIELDS and right in MARKET_FIELDS
+                and MARKET_FIELDS[left][2] == MARKET_FIELDS[right][2])
+    return FIELDS[left] == FIELDS[right]
+
+
+def available_fields(market_data=False):
+    return ALL_FIELDS if market_data else FIELDS
+
+
+def field_metadata(market_data=False):
     return [{"field": name, "type": kind, "operators": list(field_operators(name)),
              "minimum": BOUNDS.get(name, (None, None))[0],
-             "maximum": BOUNDS.get(name, (None, None))[1]}
-            for name, kind in FIELDS.items()]
+             "maximum": BOUNDS.get(name, (None, None))[1],
+             **({"dataset": MARKET_FIELDS[name][0], "source_field": MARKET_FIELDS[name][1],
+                 "unit": MARKET_FIELDS[name][2]} if name in MARKET_FIELDS else {})}
+            for name, kind in available_fields(market_data).items()]

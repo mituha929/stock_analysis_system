@@ -931,11 +931,20 @@ class MySQLCandleRepository(MySQLInstrumentRepository):
                 cursor.execute(
                     "SELECT id, status, stage, started_at, updated_at, completed_at, board_instrument_count, "
                     "odd_lot_instrument_count, queued_jobs, processed_jobs, completed_jobs, "
-                    "insufficient_jobs, failed_jobs, message, error_message "
+                    "insufficient_jobs, failed_jobs, message, error_message, configuration_json "
                     "FROM daily_backfill_runs ORDER BY id DESC LIMIT %s",
                     (bounded_limit,),
                 )
-                return [dict(row) for row in cursor.fetchall()]
+                result = []
+                for raw in cursor.fetchall():
+                    row = dict(raw)
+                    try:
+                        configuration = json.loads(row.pop("configuration_json", "{}"))
+                    except (TypeError, ValueError):
+                        configuration = {}
+                    row["counter_scope"] = "run_attempts" if isinstance(configuration, dict) and configuration.get("counter_version") == 2 else "legacy_cumulative"
+                    result.append(row)
+                return result
             except Exception as error:
                 raise MySQLRepositoryError(f"讀取每日自動更新 Log 失敗：{error}") from error
             finally:

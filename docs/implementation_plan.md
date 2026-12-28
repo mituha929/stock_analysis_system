@@ -58,7 +58,7 @@ WHERE r.net_difference_flag = 1;
 | `market_data_margin_market_daily` | 上市讀取同一份日報的市場信用交易統計。上櫃張數依有完整日期的個股日報加總，融資金額從櫃買中心看板取得，並以同日融資及融券張數交叉核對年份和日期。各欄保留來源單位 |
 | `market_data_institutional_market_daily` | 上櫃股票和有價證券各自形成一個系列。依版本保存法人分類、買進、賣出、官方淨額、`net_difference_flag` 與帶符號的 `net_difference_twd` |
 | `market_data_revenue_monthly` | 依版本存公司每月、累計和對比營收，保留原始成長率和備註。未查證的合併範圍為 `NULL` |
-| `market_data_financial_statements`、`market_data_financial_facts` | 依版本存公司、年季、報表類型與一般業分類。明細保存原始科目與單位，未查證的標準科目代碼及合併範圍為 `NULL` |
+| `market_data_financial_statements`、`market_data_financial_facts` | 依版本存公司、年季、報表類型與 `ci/basi/bd/fh/ins/mim` 產業分類。明細保存原始科目與單位，未查證的標準科目代碼及合併範圍為 `NULL` |
 
 匯入從官方原始快取重算 SHA-256、驗證市場與期間，再解析數值。每份報表以單一交易提交版本、資料列與有效指標。相同原文略過，晚取得的不同快照可成為有效版本，較早取得的快照只存歷史。候選有效版本若缺少原先已存在的資料列，整份拒絕並保留原版，正式更正若確實需要刪除資料列，先人工核實。資料庫錯誤會回滾該報表，停止該輪後續匯入。
 
@@ -99,9 +99,13 @@ MySQL 金額使用 `DECIMAL(38,12)`。SQLite 測試以文字保存同一精確�
 .\.venv\Scripts\python.exe -B -X utf8 -m scripts.run_market_data manual --group daily --period 2026-10-07 --market TPEx
 ```
 
-目前專案交易日曆快照的覆蓋截止日是 2026-10-26。超出範圍的日資料排程會回報 `trading_calendar_coverage_required`。正式排程前，提供覆蓋目標日且已核實的日曆檔給 `--calendar`。晚間補正回看最近五個已驗證交易日，月營收月底回看最近兩個月，財報在每月一日回看前兩季。
+既有歷史表單模式以 `--calendar` 指定已核實的交易日曆。晚間補正回看最近五個交易日，月營收月底回看最近兩個月，財報在每月一日回看前兩季。
 
-連線抓取需明確加上 `--live`，並提供核准來源與預期覆蓋清單。來源清單為 JSON 字串陣列，ID 為 `資料集:市場:範圍`，如 `institutional_market:TPEx:securities`。大盤融資融券的來源 ID 是 `margin_market:TWSE:`、`margin_market:TPEx:`、`margin_market:TPEx:amount`。預期清單以 `report_key` 對應當期應有的公司代號或法人分類。上市市場統計與上櫃融資金額驗證固定項目，上櫃張數沿用同日個股融資融券的預期覆蓋清單。未完成覆蓋核對的資料在 API 標為 `is_complete=false`。
+Windows 工作可用 `-OpenData` 走官方開放介面。此模式從[證交所年度開休市表](https://data.gov.tw/dataset/11761)刷新清單，成功後 24 小時內沿用快取，並併入本機補充休市公告。跨年沿用已保存的前一年度資料，新年度缺資料時先暫停日報。籌碼日報按交易日安排，月營收和季報按申報日曆安排。排程使用目前的 Windows 登入帳戶，最近一次啟動的日誌在 `output/market_data_task/latest.log`。
+
+開放介面排程涵蓋上櫃四類籌碼及上市櫃月營收、一般業季報，這些 OpenAPI 提供最新一期。其他適用產業季報以帶年季的 MOPS 彙總取得。上市個股與大盤三大法人、融資融券使用帶交易日期的證交所 `T86`、`BFI82U`、`MI_MARGN` 網站 JSON，22:00 核對當日與前五個交易日。上市市場法人須齊備官方六列，市場資券須齊備融資、融券交易單位與融資金額三項。上櫃融資金額已納入同一排程，採官方看板並與同日官方個股資券張數交叉核對。通過期別、欄位及數值驗證即可入庫，未核對覆蓋者標為未核實完整性。2026-11-20 正式回補與尚缺期間見[補充驗收](MARKET_DATA_SUPPLEMENT_ACCEPTANCE.md)。
+
+連線抓取需明確加上 `--live`。使用 `--open-data` 時由程式選定上述來源，若使用其他網站來源模式，另傳核准來源及預期覆蓋清單。來源清單為 JSON 字串陣列，ID 為 `資料集:市場:範圍`，如 `institutional_market:TPEx:securities`。大盤融資融券的來源 ID 是 `margin_market:TWSE:`、`margin_market:TPEx:`、`margin_market:TPEx:amount`。預期清單以 `report_key` 對應當期應有的公司代號或法人分類。上市市場統計與上櫃融資金額驗證固定項目，上櫃張數沿用同日個股融資融券的預期覆蓋清單。未完成覆蓋核對的資料在 API 標為 `is_complete=false`。
 
 正式 MySQL 依序人工審核並套用 [P2 建表](../sql/market_data_p2_mysql.sql) 與 [P3 進度表](../sql/market_data_p3_mysql.sql)。[Windows 排程腳本](../scripts/Register-MarketDataTask.ps1) 預設列出動作與 15 個觸發時點。核准後用 `-Install` 註冊，要求主機時區為台北，遇到既有同名工作會停止。報表已完成或同一窗口已嘗試時略過，避免三個觸發點重複抓取。跨行程以 SQLite 鎖或 MySQL 具名鎖保護；若來源封鎖則持久記錄在 `blocked_hosts.json`，需查明原因再解除。
 
@@ -135,11 +139,15 @@ MySQL 金額使用 `DECIMAL(38,12)`。SQLite 測試以文字保存同一精確�
 
 隔離 SQLite 驗證 37 項離線測試。用回填的 SQLite 核對 7 個實值和狀態案例，另連續執行 40 次本機 ASGI 查詢。詳見[驗證結果](../tests/output/market_data_p345/verification.json)。正式 MySQL、任務註冊、實際官網排程與對外 APP 授權仍須依規格審核。
 
+### P6 選股、Ollama 與回測
+
+新增私有規則草稿、籌碼與技術條件選股、歷史版本查詢及嚴格時點重播。時點證據可按版本與原文雜湊登記，重大訊息發布時間與完整報表可得時間分開保存。操作方式及驗收範圍見 [P6 使用說明](MARKET_DATA_P6.md)。
+
 ## 後續交付
 
 - P2 交付 MySQL migration、入庫程式及 SQLite 驗收。正式套用須依第二階段規格先做人工審核。
-- P3、P4 交付定期／手動更新、分段回填與監控。正式啟用需要最新日曆、各來源核准清單及當期應有識別鍵。一般業之外的報表欄位、法人買賣明細及融資券流量需逐類確認。
+- P3、P4 交付定期／手動更新、分段回填與監控。正式啟用需要最新日曆、各來源核准清單及當期應有識別鍵。各產業季報已入庫並納入排程，跨產業選股指標映射、法人買賣明細及融資券流量仍需逐類確認。
 - P5 交付私有唯讀查詢與權限。對外供應資料前逐來源核對再散布範圍。
-- P6 選股、Ollama 和回測。重大訊息時間與財報完整欄位可得時間分開記錄。未知時間及未取得的歷史版本不進嚴格時點回測。
+- P6 正式回測資料需逐版補核可得時間。K 線回測與交易績效需要具備歷史版本的行情及明確的成交規則。
 
 後續按第二階段規格的分段審查進行。
