@@ -82,13 +82,14 @@ class OllamaClient:
     def __init__(self, config: OllamaConfig):
         self.config = config
 
-    def chat(self, messages: list[dict], schema: dict) -> str:
+    def chat(self, messages: list[dict], schema: dict, *, num_predict: int | None = None) -> str:
         if not self.config.enabled:
             raise AIError("ai_disabled", "自然語言解析已停用。", 503)
+        predict_limit = 700 if num_predict is None else max(64, min(2048, int(num_predict)))
         body = {
             "model": self.config.model, "messages": messages, "format": schema,
             "think": False, "stream": False, "keep_alive": 0 if self.config.keep_alive == "0" else self.config.keep_alive,
-            "options": {"temperature": 0, "seed": 42, "num_ctx": self.config.num_ctx, "num_predict": 700},
+            "options": {"temperature": 0, "seed": 42, "num_ctx": self.config.num_ctx, "num_predict": predict_limit},
         }
         request = Request(
             self.config.base_url + "/api/chat",

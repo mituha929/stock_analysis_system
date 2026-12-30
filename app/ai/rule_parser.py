@@ -1,4 +1,5 @@
 from time import perf_counter
+import unicodedata
 
 from pydantic import ValidationError
 
@@ -9,6 +10,10 @@ from app.ai.validation import check_rule, reject, schema_errors
 from app.rules.fields import MARKET_FIELDS
 from app.rules.schemas import rule_fields
 from app.rules.validation import issue
+
+
+def _normalize_quote(value: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
 
 def parse_rule(payload: ParseRequest, client: OllamaClient, *, market_data=False) -> ParseResponse:
@@ -28,8 +33,10 @@ def parse_rule(payload: ParseRequest, client: OllamaClient, *, market_data=False
     if draft.rule is not None and not market_data and rule_fields(draft.rule) & MARKET_FIELDS.keys():
         reject([issue("unsupported_field", "/rule", "籌碼與基本面條件需使用私有規則草稿入口。")])
     # Never expose a partial executable tree if any requested condition is unresolved.
+    normalized_input = _normalize_quote(payload.text)
     invalid_quotes = [issue("invalid_assumption", f"/assumptions/{i}/source_text", "假設引用文字不在原始輸入中。")
-                      for i, item in enumerate(draft.assumptions) if item.source_text not in payload.text]
+                      for i, item in enumerate(draft.assumptions)
+                      if not _normalize_quote(item.source_text) or _normalize_quote(item.source_text) not in normalized_input]
     if invalid_quotes:
         raise AIError("invalid_assumption", "模型假設未正確引用原始文字，請重試或改寫條件。", 422, errors=invalid_quotes)
     if draft.unresolved_conditions:

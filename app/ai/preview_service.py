@@ -29,7 +29,10 @@ def make_preview(text,settings,parsed=None,issues=(),watchlist=None,store=None):
 
 
 def publish_preview(data,store):
-    policy=ScreenerQuality(data["settings"]["history_interval"]).snapshot()
+    policy=ScreenerQuality(
+        data["settings"]["history_interval"],
+        use_previous_trading_day=bool(data["settings"].get("use_previous_trading_day",False)),
+    ).snapshot()
     data["expected_period_end"]=policy["expected_period_end"]
     result=deepcopy(data)
     result.update(status="draft" if data["rule"] else "needs_clarification",requires_confirmation=True,
@@ -71,7 +74,10 @@ def confirmed_data(payload,store=None):
     if data["unresolved_conditions"] or problems:
         raise AIError("needs_clarification","條件尚未釐清，不允許執行部分規則。",422)
     config=settings.screener(rule)
-    if ScreenerQuality(config.history_interval).end.isoformat()!=data["expected_period_end"]:
+    if ScreenerQuality(
+        config.history_interval,
+        use_previous_trading_day=settings.use_previous_trading_day,
+    ).end.isoformat()!=data["expected_period_end"]:
         raise AIError("preview_changed","最近已完成交易期間已改變，請重新預覽日期與條件再確認。",409)
     store.read(payload.preview_id,payload.revision,claim=True)
     return data,config

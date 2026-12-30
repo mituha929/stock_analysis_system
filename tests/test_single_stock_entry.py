@@ -15,7 +15,7 @@ from app.services.screener_quality import ScreenerQuality
 from app.services.taiwan_trading_calendar import latest_trading_day_on_or_before
 from test_rules import request
 
-NOW=datetime(2026,10,30,7,tzinfo=timezone.utc)
+NOW=datetime(2026,10,30,10,tzinfo=timezone.utc)
 
 
 def bars(count=90,stale=False):
@@ -32,7 +32,7 @@ class EntryTests(TestCase):
         self.store=PreviewStore()
         self.enterContext(patch.object(ScreenerQuality,"_halt_evidence",return_value={}))
         for path in ("app.ai.preview_service.ScreenerQuality","app.ai.single_stock.ScreenerQuality"):
-            self.enterContext(patch(path,side_effect=lambda interval:ScreenerQuality(interval,NOW)))
+            self.enterContext(patch(path,side_effect=lambda interval,**kw:ScreenerQuality(interval,NOW,**kw)))
         self.repo=Mock()
         self.repo.__enter__=Mock(return_value=self.repo);self.repo.__exit__=Mock(return_value=None)
         self.repo.instruments.return_value=[dict(market_no=0,symbol="2454",name="測試商品")]

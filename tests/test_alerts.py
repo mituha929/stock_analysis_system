@@ -220,7 +220,10 @@ class AlertAPITests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.service = AlertService(Path(self.temp.name) / "alerts.db", lambda alert: {"data_at": 1, "result": {"matched": False, "status": "not_matched"}})
+        prev_moved = getattr(app.state, "alerts_moved", False)
+        app.state.alerts_moved = False
         app.state.alert_service = self.service
+        self.addCleanup(lambda: setattr(app.state, "alerts_moved", prev_moved))
         self.addCleanup(lambda: delattr(app.state, "alert_service"))
 
     def test_http_create_check_manage_and_history(self):

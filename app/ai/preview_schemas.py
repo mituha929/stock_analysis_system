@@ -13,6 +13,7 @@ class PreviewSettings(StrictModel):
     history_bars: int = Field(default=360, ge=20, le=2000, strict=True)
     limit: int = Field(default=20, ge=1, le=1000, strict=True)
     timeout_seconds: int = Field(default=120, ge=1, le=300, strict=True)
+    use_previous_trading_day: bool = Field(default=False, strict=True)
     sort: list[SortSpec] = Field(default_factory=lambda: [
         SortSpec(field="matched_count",direction="desc"),
         SortSpec(field="direction_score",direction="desc"),
@@ -26,7 +27,7 @@ class PreviewSettings(StrictModel):
         return self
 
     def screener(self, rule):
-        return ScreenerRequest.model_validate({**self.model_dump(),"rule":rule})
+        return ScreenerRequest.model_validate({**self.model_dump(exclude={"use_previous_trading_day"}),"rule":rule})
 
 
 class PreviewRequest(ParseRequest):

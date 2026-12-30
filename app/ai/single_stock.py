@@ -184,7 +184,10 @@ def confirm_entry(payload,store=None):
             or settings.universe.symbols!=[data["stock_analysis"]["symbol"]]
             or data["rule"]!=rule or data["stock_analysis"]["strategy"]!=strategy):
         raise AIError("preview_changed","單股條件或範圍不完整，請重新預覽。",409)
-    if ScreenerQuality(settings.history_interval).end.isoformat()!=data["expected_period_end"]:
+    if ScreenerQuality(
+        settings.history_interval,
+        use_previous_trading_day=settings.use_previous_trading_day,
+    ).end.isoformat()!=data["expected_period_end"]:
         raise AIError("preview_changed","最近已完成交易期間已改變，請重新預覽資料日期。",409)
     store.read(payload.preview_id,payload.revision,claim=True)
     return data,settings
@@ -214,7 +217,10 @@ def analyze_entry(payload,client,repository_factory,store=None):
     data,settings=confirm_entry(payload,store)
     symbol=data["stock_analysis"]["symbol"]
     strategy,rule,summaries=strategy_for(data["intent"])
-    policy=ScreenerQuality(settings.history_interval)
+    policy=ScreenerQuality(
+        settings.history_interval,
+        use_previous_trading_day=settings.use_previous_trading_day,
+    )
     response=dict(intent=data["intent"],action=data["stock_analysis"]["action"],symbol=symbol,name=None,source="mysql",complete=True,
         history_interval=settings.history_interval,candle_table=settings.candle_table,
         strategy=deepcopy(strategy),assessment="insufficient_data",summary=summaries["insufficient_data"],

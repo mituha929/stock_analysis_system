@@ -30,6 +30,9 @@ def read_v1_watchlist():
         if not isinstance(symbols, list) or not all(isinstance(symbol, str) for symbol in symbols):
             raise ValueError("invalid watchlist")
         return symbols
+    except HTTPError as exc:
+        exc.close()
+        raise HTTPException(503, "暫時無法讀取 8000 的自選股，可改選市場或指定股票。") from exc
     except (URLError, OSError, ValueError) as exc:
         raise HTTPException(503, "暫時無法讀取 8000 的自選股，可改選市場或指定股票。") from exc
 

@@ -49,6 +49,8 @@ def input_issues(text, settings):
     issues=[]
     if re.search(r"賺錢|穩賺|保證.*(?:獲利|上漲)|一定.*(?:漲|賺)|必漲|上漲機率|獲利機率",text):
         issues.append("無法事先確定哪檔會獲利；請改為明確的技術觀察條件。技術分數不能代表獲利機率。")
+    if re.search(r"下單|委託買|委託賣|自動交易|執行\s*SQL|DROP\s+TABLE|DELETE\s+FROM|import\s+os",text,re.I):
+        issues.append("本系統僅提供唯讀分析與觀察條件，不支援真實下單、自動交易或執行程式／SQL。")
     if re.search(r"財報|營收|EPS|本益比|殖利率|新聞|籌碼|法人|公司.*獲利|本金|持股|成本|減碼|賣出一半",text,re.I):
         issues.append("目前只支援既有技術指標；財報、新聞、籌碼與個人持股損益不支援，不能用技術分數代替。")
     if re.search(r"再加上|把剛才|上一個條件|放寬一點|刪掉剛才",text):

@@ -129,9 +129,9 @@ async function main(){
     assert(node('ai-result-summary').textContent.includes('這套策略未成立'));
   }
   assert.equal(uiCalls.filter(p=>p.endsWith('/execute')).length,4);
-  console.log('Single-stock UI passed: exact symbol preview, explicit confirmation, one execute, and evidence/data-quality rendering without a screener result shape.');
-  console.log('Sell UI passed: separate exit purpose, OR explanation, fresh confirmation and exit-specific results.');
-  console.log('Add/reduce UI passed: separate intent and confirmation for each action, strategy meaning and position-size limitations.');
-  console.log('AI frontend checks passed: stale replies, no auto-execute, single-flight/duplicate clicks, edit revocation, re-confirmation, stale result isolation, busy/failure states, safe text rendering and first-release scope.');
+  console.log('單股觀察介面通過：精確代號預覽、明確確認後單次執行，且證據／資料品質顯示正確。');
+  console.log('賣出介面通過：獨立出場目的、任一符合（OR）說明、重新確認及出場專屬結果。');
+  console.log('加碼／減碼介面通過：各自獨立意圖與確認、策略意義說明及不含張數／比例限制。');
+  console.log('AI 前端狀態機全部通過：過期回應丟棄、禁止自動執行、防連點、修改撤銷、重新確認、舊結果隔離、忙碌／失敗狀態、安全純文字渲染與首版範圍限制。');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

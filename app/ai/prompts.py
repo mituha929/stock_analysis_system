@@ -38,6 +38,15 @@ unresolved_conditions 為繁體中文原因字串陣列，沒有問題則為[]�
 不執行選股、不產生股票名單。條件是否合法與是否符合原意是兩回事，結果必須等待使用者確認。
 """
     system += "欄位登錄表：\n" + json.dumps(registry, ensure_ascii=False, separators=(",", ":"))
+    explicit_example = {
+        "rule": {"logic": "AND", "rules": [
+            {"field": "price", "operator": ">", "value": {"field": "ma60"}},
+            {"field": "volume_ratio_5d", "operator": ">=", "value": 1.2},
+            {"field": "rsi14", "operator": "<=", "value": 65},
+        ]},
+        "assumptions": [],
+        "unresolved_conditions": [],
+    }
     example = {
         "rule": {"logic": "AND", "rules": [
             {"field": "direction_score", "operator": ">=", "value": 70},
@@ -52,6 +61,8 @@ unresolved_conditions 為繁體中文原因字串陣列，沒有問題則為[]�
     }
     return [
         {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps({"history_interval": "day", "text": "股價高於MA60，且5日量比至少1.2倍，RSI14不超過65"}, ensure_ascii=False)},
+        {"role": "assistant", "content": json.dumps(explicit_example, ensure_ascii=False)},
         {"role": "user", "content": json.dumps({"history_interval": "day", "text": "找比較強、放量、風險不要太高的股票"}, ensure_ascii=False)},
         {"role": "assistant", "content": json.dumps(example, ensure_ascii=False)},
         {"role": "user", "content": json.dumps({"history_interval": interval, "text": text}, ensure_ascii=False)},

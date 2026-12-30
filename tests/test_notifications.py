@@ -122,7 +122,10 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(self.alerts.events(), [])
 
     def test_http_workflow_and_validation(self):
+        prev_moved = getattr(app.state, "alerts_moved", False)
+        app.state.alerts_moved = False
         app.state.alert_service = self.alerts
+        self.addCleanup(lambda: setattr(app.state, "alerts_moved", prev_moved))
         self.addCleanup(lambda: delattr(app.state, "alert_service"))
         status, item = asyncio.run(request("POST", "/api/v1/notifications/test"))
         self.assertEqual(status, 201)

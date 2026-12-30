@@ -1,25 +1,50 @@
 """Opt-in complete-period policy for guided AI scans. No network or writes."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 from app.services.backfill_policy import period_start, aggregate_period_end
 from app.services.taiwan_trading_calendar import (
     latest_trading_day_on_or_before, latest_completed_trading_week, latest_completed_trading_month)
 
 TAIPEI=timezone(timedelta(hours=8))
+DEFAULT_DAY_READY_TIME="17:30"
+
+
+def configured_day_ready_time():
+    raw=os.getenv("CAPITAL_V3_DAY_READY_TIME",DEFAULT_DAY_READY_TIME).strip()
+    match=re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)",raw)
+    if not match:
+        return time(17,30),DEFAULT_DAY_READY_TIME
+    return time(int(match.group(1)),int(match.group(2))),raw
 
 
 class ScreenerQuality:
-    def __init__(self, interval, now=None):
+    def __init__(self, interval, now=None, *, use_previous_trading_day=False):
         if interval not in {"day","week","month"}: raise ValueError("AI 選股只支援日／週／月 K")
         self.interval=interval
         self.now=(now or datetime.now(timezone.utc)).astimezone(TAIPEI)
-        # Match the existing conservative 14:00 completion boundary, explicitly
-        # in Taipei rather than relying on the execution host's timezone.
-        day=self.now.date()-timedelta(days=self.now.hour<14)
-        self.end={"day":latest_trading_day_on_or_before,"week":latest_completed_trading_week,
-                  "month":latest_completed_trading_month}[interval](day)
+        self.ready_time,self.ready_time_label=configured_day_ready_time()
+        self.use_previous_trading_day=bool(use_previous_trading_day)
+        # Before the daily backfill ready cutoff (default 17:30 Taipei), use the
+        # previous completed trading day so post-close queries (14:00~17:30)
+        # remain usable without misrepresenting yesterday's bar as today's.
+        before_ready=self.now.timetz().replace(tzinfo=None)<self.ready_time
+        day=self.now.date()-timedelta(days=1 if before_ready else 0)
+        self.before_ready_window=bool(
+            interval=="day" and before_ready and self.now.hour>=14
+            and latest_trading_day_on_or_before(self.now.date())==self.now.date()
+        )
+        resolver={"day":latest_trading_day_on_or_before,"week":latest_completed_trading_week,
+                  "month":latest_completed_trading_month}[interval]
+        self.end=resolver(day)
+        self.previous_day_end=(
+            latest_trading_day_on_or_before(self.end-timedelta(days=1))
+            if interval=="day" else None
+        )
+        if interval=="day" and self.use_previous_trading_day and not before_ready and self.previous_day_end:
+            self.end=self.previous_day_end
         self.label=period_start(interval,self.end)
         self.periods={}; self.halts=self._halt_evidence()
 
@@ -74,13 +99,28 @@ class ScreenerQuality:
             else:
                 info["instrument_status"]="unknown"
                 note="可能為缺資料、無成交或停牌；沒有足夠證據判定，不能推定仍正常交易。"
+            if self.interval=="day" and not self.use_previous_trading_day and self.previous_day_end:
+                info["can_fallback_to_previous_day"]=True
+                info["fallback_period_end"]=self.previous_day_end.isoformat()
+                return "stale_data",[
+                    f"今日（{self.label}）資料未到齊，是否改用昨日（{self.previous_day_end}）資料執行？",
+                    note,
+                ],info
             return "stale_data",[f"最新完整 K 線未到應有期間 {self.label}。",note],info
         return None,[],info
 
     def snapshot(self):
+        if self.interval=="day" and self.use_previous_trading_day:
+            note=f"使用者已確認改用前一交易日 {self.end} 資料執行（非今日收盤資料）；不代表所有歷史 K 線連續無缺口。"
+        elif self.before_ready_window:
+            note=f"目前為盤後更新前（{self.ready_time_label} 前），先採用前一交易日 {self.end} 收盤資料；不代表所有歷史 K 線連續無缺口。"
+        else:
+            note="只使用已確認完整且最新期間的資料；不代表已證明所有歷史 K 線連續無缺口。"
         return dict(policy="complete_period_v1",checked_at=self.now.isoformat(),
             expected_period_end=self.end.isoformat(),expected_period_label=self.label.isoformat(),
-            note="只使用已確認完整且最新期間的資料；不代表已證明所有歷史 K 線連續無缺口。")
+            day_ready_time=self.ready_time_label,
+            using_previous_trading_day=bool(self.before_ready_window or self.use_previous_trading_day),
+            note=note)
 
     def describe(self,decision):
         from app.ai.rule_preview import explain_rule

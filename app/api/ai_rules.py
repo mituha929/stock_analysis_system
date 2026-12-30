@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from app.ai.ollama_client import AIError, OllamaClient, OllamaConfig
 from app.ai.rule_parser import parse_rule
+from app.ai.router import RoutingConfig, default_limiter, default_routing_log, parse_rule_routed
 from app.ai.schemas import ParseRequest, ParseResponse, ValidateRequest, ValidateResponse
 from app.ai.validation import validated_rule
 from app.ai.preview_schemas import PreviewRequest, ReviseRequest, ExecuteRequest, InvalidateRequest
@@ -22,6 +23,28 @@ router = APIRouter(prefix="/api/v1/ai/rules")
 parse_lock = Lock()
 
 
+@router.get("/routing", tags=["V3.8 自然語言規則解析"], summary="查看 Ollama 任務路由設定與佇列狀態（不含提示詞與秘密）")
+def routing_status():
+    try:
+        base = OllamaConfig.from_env()
+        cfg = RoutingConfig.from_env(base)
+        return {
+            "enabled": base.enabled,
+            "mode": cfg.mode,
+            "small_enabled": cfg.small_enabled,
+            "small_model": cfg.small_model,
+            "large_model": cfg.large_model,
+            "small_timeout_seconds": cfg.small_timeout,
+            "large_timeout_seconds": cfg.large_timeout,
+            "max_concurrency": 1,
+            "keep_alive": base.keep_alive,
+            "queue": default_limiter.snapshot(),
+            "recent": default_routing_log.recent(20),
+        }
+    except AIError as exc:
+        raise HTTPException(exc.status, exc.detail()) from exc
+
+
 @router.post("/parse", response_model=ParseResponse, tags=["V3.8 自然語言規則解析"], summary="將自然語言解析為待確認的規則草稿",
              description="僅呼叫設定的 Ollama，驗證現有欄位、型態及規則深度。不執行選股、不讀寫資料庫、不呼叫群益。語意仍須人工確認；未解決條件回傳 rule=null。")
 def parse_rules(payload: ParseRequest):
@@ -33,6 +56,15 @@ def parse_rules(payload: ParseRequest):
         raise HTTPException(exc.status, exc.detail()) from exc
     finally:
         parse_lock.release()
+
+
+@router.post("/parse-routed", response_model=ParseResponse, tags=["V3.8 自然語言規則解析"], summary="經 L0/L1/L2/ASK 路由器解析自然語言規則草稿",
+             description="使用確定性任務分類、單並發有界佇列、小模型失敗最多升級一次大模型。預設關閉小模型導流。")
+def parse_rules_routed(payload: ParseRequest):
+    try:
+        return parse_rule_routed(payload)
+    except AIError as exc:
+        raise HTTPException(exc.status, exc.detail()) from exc
 
 
 @router.post("/validate", response_model=ValidateResponse, tags=["V3.9 規則驗證"],
@@ -91,7 +123,10 @@ def execute_rules(payload: ExecuteRequest):
             owns_parse=True
             return analyze_entry(payload,OllamaClient(OllamaConfig.from_env()),ScreenerRepository)
         data,config=confirmed_data(payload)
-        policy=ScreenerQuality(config.history_interval)
+        policy=ScreenerQuality(
+            config.history_interval,
+            use_previous_trading_day=payload.settings.use_previous_trading_day,
+        )
         with ScreenerRepository() as repository:
             result=screen(config,repository,data["resolved_watchlist"],quality_policy=policy)
         return {**result,"confirmed_preview":dict(revision=payload.revision,

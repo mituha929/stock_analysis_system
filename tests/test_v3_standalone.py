@@ -225,3 +225,71 @@ class StandaloneV3Tests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await asyncio.to_thread(feed.shutdown)
                 thread.join()
+
+    async def test_a1_v1_outage_and_mysql_failure_boundaries(self):
+        from urllib.error import HTTPError, URLError
+        from app.services.mysql_instrument_repository import MySQLRepositoryError
+        from app.services.v3_watchlist import read_v1_quote, read_v1_watchlist
+
+        # 8000 watchlist HTTPError closes response and returns HTTP 503.
+        http_err = HTTPError("http://127.0.0.1:8000/api/v1/watchlist", 503, "down", {}, None)
+        with patch("app.services.v3_watchlist._read_v1", side_effect=http_err):
+            with patch.object(http_err, "close") as close_mock:
+                with self.assertRaises(Exception) as ctx:
+                    read_v1_watchlist()
+                self.assertEqual(getattr(ctx.exception, "status_code", None), 503)
+                close_mock.assert_called_once()
+
+        # 8000 quote outage raises safe error rather than fake data.
+        with patch("app.services.v3_watchlist._read_v1", side_effect=URLError("refused")):
+            with self.assertRaisesRegex(ValueError, "8000"):
+                read_v1_quote("2330")
+
+        # 8000 down does not block historical MySQL symbol screening.
+        with patch("app.v3_main.read_v1_watchlist", side_effect=AssertionError("must not call 8000")):
+            async with app.router.lifespan_context(app):
+                with patch("app.api.screener.ScreenerRepository"), patch("app.api.screener.screen", return_value={"complete": True, "items": []}):
+                    status, body = await request("POST", "/api/v1/screener/run", {
+                        "universe": {"kind": "symbols", "markets": [0], "symbols": ["2330"]},
+                        "rule": {"field": "price", "operator": ">", "value": 10},
+                    })
+                self.assertEqual(status, 200)
+                self.assertTrue(body["complete"])
+
+                # MySQL outage returns 503, never empty 200.
+                with patch("app.api.screener.ScreenerRepository", side_effect=MySQLRepositoryError("mysql offline")):
+                    status, _ = await request("POST", "/api/v1/screener/run", {
+                        "universe": {"kind": "symbols", "markets": [0], "symbols": ["2330"]},
+                        "rule": {"field": "price", "operator": ">", "value": 10},
+                    })
+                self.assertEqual(status, 503)
+
+    def test_a1_handoff_idempotent_and_reversed_quote_preserves_baseline(self):
+        now = [1000.0]
+        quotes = [{"symbol": "2330", "price": 9.0, "updated_at": datetime.fromtimestamp(1000.0, timezone.utc).isoformat()}]
+
+        def make_eval(alert):
+            from app.services.alert_observation import observe_alert
+            from app.schemas.models import Quote
+            return observe_alert(alert, None, now[0], quote_reader=lambda _: Quote.model_validate(quotes[0]))
+
+        legacy = AlertService(self.legacy_path, make_eval, clock=lambda: now[0])
+        alert = legacy.create(AlertCreate(name="rev", symbol="2330", source="quote", check_interval_seconds=1,
+                                          rule={"field": "price", "operator": ">", "value": 10}))
+        # First baseline: false at t=1000.
+        self.assertIsNone(legacy.check(alert["id"], force=True)["event"])
+        # Reversed timestamp t=990 with higher price must be ignored and keep baseline.
+        now[0] = 1005.0
+        quotes[0] = {"symbol": "2330", "price": 20.0, "updated_at": datetime.fromtimestamp(990.0, timezone.utc).isoformat()}
+        res = legacy.check(alert["id"], force=True)
+        self.assertIsNone(res["event"])
+        self.assertIn("時間倒退", res["alert"]["last_error"])
+        self.assertFalse(res["alert"]["last_match"])
+
+        # Handoff run twice is idempotent and preserves alert count.
+        AlertService(self.v3_path, make_eval, clock=lambda: now[0])
+        handoff_alerts(self.v3_path, self.legacy_path)
+        handoff_alerts(self.v3_path, self.legacy_path)
+        dest = AlertService(self.v3_path, make_eval, clock=lambda: now[0])
+        self.assertEqual(len(dest.list()), 1)
+        self.assertEqual(dest.list()[0]["id"], alert["id"])
