@@ -1,10 +1,16 @@
 const $ = (id) => document.getElementById(id);
 const controls = ["markets", "intervals", "target-bars", "resume", "reload", "refresh", "prepare-all", "retry", "pause", "continue"];
-let statusLoading = false;
-let workerLoading = false;
+const workerLabels = { idle: "等待工作", preparing: "完整重抓準備中", queued: "已排入續跑", planning: "正在重建工作計畫", prepared: "工作已準備", running: "執行中", paused: "已暫停", waiting_connection: "等待群益連線", waiting_database: "等待資料庫", waiting_trading_day: "等待下一交易日", waiting_backfill: "慢速補齊等待中", waiting_review: "空資料待查證", completed: "完成", error: "工作失敗", limited: "已達本次工作數上限" };
+const summaryEntries = new Map();
+const summaryStaleSeconds = 60;
+let pageActive = false;
+let workerTimer = null;
+let workerRetryDelay = 15000;
+let workerRequest = null;
+let summaryRequest = null;
+let dayGapsRequest = null;
+let prepareCheck = null;
 let actionBusy = false;
-let statusQueued = false;
-let dayGapsLoading = false;
 let dayGapsOffset = 0;
 let dayGapsTotal = 0;
 let dayGapsMarkets = null;
@@ -31,7 +37,7 @@ function formatFetchDuration(seconds) {
 
 function updateControls() {
   // A slow read must never disable the pause/resume controls.
-  controls.forEach((id) => { $(id).disabled = id === "reload" ? statusLoading : actionBusy; });
+  controls.forEach((id) => { $(id).disabled = id === "reload" ? Boolean(summaryRequest) : actionBusy; });
 }
 
 function statusMessage(message, error = false) {
@@ -166,7 +172,6 @@ function formatDayGapCounts(audit) {
 }
 
 function renderWorker(worker) {
-  const workerLabels = { preparing: "完整重抓準備中", queued: "已排入續跑", planning: "正在重建工作計畫", prepared: "工作已準備", running: "執行中", paused: "已暫停", waiting_connection: "等待群益連線", waiting_trading_day: "等待下一交易日", waiting_backfill: "慢速補齊等待中", completed: "完成", error: "工作失敗", limited: "已達本次工作數上限" };
   $("worker-state").textContent = `${workerLabels[worker.state] || "等待工作"}${worker.pause_requested ? "；已請求安全暫停" : ""}${worker.pause_reason ? `：${worker.pause_reason}` : ""}`;
   if (worker.state === "waiting_review") $("worker-state").textContent = "空資料待查證（不代表完整）；" + (worker.pause_reason || "");
   $("worker-detail").textContent = worker.current_symbol
@@ -299,56 +304,152 @@ function render(data) {
   $("active-jobs").textContent = activeJobs.toLocaleString("zh-TW");
   $("failed-total").textContent = failed.toLocaleString("zh-TW");
   $("failure-panel").hidden = failures.childElementCount === 0;
-  $("generated-at").textContent = `查詢時間：${dateTime(data.generated_at)}`;
   renderSchedule(data.schedule);
   renderScheduleLogs(data.schedule_logs || []);
 }
 
-async function jsonRequest(url, options = {}, timeoutMs = 20000) {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+async function jsonRequest(url, options = {}, timeoutMs = 20000, controller = new AbortController()) {
+  let timedOut = false;
+  const timeout = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
     const response = await fetch(url, { cache: "no-store", ...options, signal: controller.signal });
-    const data = await response.json().catch(() => ({}));
+    const data = await response.json().catch((error) => {
+      if (controller.signal.aborted) throw error;
+      return {};
+    });
+    if (controller.signal.aborted) throw controller.signal.reason;
     if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `${response.status} ${response.statusText}`);
     return data;
   } catch (error) {
-    if (error.name === "AbortError") throw new Error("要求逾時；這不代表背景工作已停止，請查看回補進度，勿重複送出。");
+    if (timedOut) throw new Error("要求逾時；這不代表背景工作已停止，請查看回補進度，勿重複送出。");
     throw error;
   } finally { window.clearTimeout(timeout); }
 }
 
-async function loadWorker() {
-  if (workerLoading) return;
-  workerLoading = true;
-  try {
-    const worker = await jsonRequest("/api/v1/backfill/control", {}, 5000);
-    renderWorker(worker);
-    $("control-status").textContent = worker.control_version >= 7 ? "已載入互斥重抓與自動啟動；手動回補休市日亦可。補齊目標不是儲存上限。" : "目前 API 尚未載入互斥重抓與自動啟動；請先安全暫停，再自行安排重啟 API。";
-  } catch (error) { $("control-status").textContent = `回補控制狀態讀取失敗：${error.message}`; }
-  finally { workerLoading = false; }
+function pageVisible() {
+  return pageActive && !document.hidden;
 }
 
-async function loadStatus({ quiet = false, force = false } = {}) {
-  if (statusLoading) { if (!quiet) statusQueued = true; return; }
-  statusLoading = true;
-  const selected = params().toString();
-  const begin = performance.now();
-  updateControls();
-  $("query-status").textContent = "正在讀取資料庫狀態；暫停／繼續按鈕仍可使用…";
+function stopWorkerRead() {
+  window.clearTimeout(workerTimer);
+  workerTimer = null;
+  workerRequest?.abort();
+  workerRequest = null;
+}
+
+async function loadWorker() {
+  workerTimer = null;
+  if (!pageVisible() || workerRequest) return;
+  const request = workerRequest = new AbortController();
+  let nextDelay = workerRetryDelay;
   try {
-    const data = await jsonRequest(`/api/v1/backfill/status?${selected}${force ? "&refresh=true" : ""}`);
-    if (selected === params().toString()) {
-      render(data);
-      const database = data.database_query_seconds == null ? "伺服器尚未提供查詢分項" : !data.database_cache_hit ? "尚未完成首次查詢" : `資料庫 ${data.database_query_seconds.toFixed(3)} 秒；共用 ${data.database_cache_age_seconds.toFixed(1)} 秒前的快照`;
-      $("query-status").textContent = data.database_error ? `背景資料庫查詢失敗：${data.database_error}；保留上次結果，稍後重試。` : `頁面回應 ${((performance.now()-begin)/1000).toFixed(2)} 秒；${data.database_refreshing ? "資料庫快照在背景更新中；顯示已取得的結果。" : "快照已就緒。"} 最近完成的資料庫查詢：${database}。`;
-    }
+    const worker = await jsonRequest("/api/v1/backfill/control", {}, 5000, request);
+    if (workerRequest !== request) return;
+    if (!Object.hasOwn(workerLabels, worker?.state)) throw new Error("伺服器尚未提供可辨識的回補狀態");
+    renderWorker(worker);
+    workerRetryDelay = 15000;
+    nextDelay = worker.state === "running" && worker.worker_active && !worker.pause_requested ? 5000 : 15000;
+    $("control-status").textContent = worker.control_version >= 7 ? "已載入互斥重抓與自動啟動；手動回補休市日亦可。補齊目標不是儲存上限。" : "目前 API 尚未載入互斥重抓與自動啟動；請先安全暫停，再自行安排重啟 API。";
   } catch (error) {
-    $("query-status").textContent = `資料庫狀態讀取失敗：${error.message}`;
+    if (workerRequest !== request) return;
+    $("worker-state").textContent = "目前回補狀態未知";
+    $("control-status").textContent = `回補控制狀態讀取失敗：${error.message}。下方進度保留上次取得的資訊。`;
+    workerRetryDelay = Math.min(workerRetryDelay * 2, 60000);
   } finally {
-    statusLoading = false;
-    updateControls();
-    if (statusQueued || selected !== params().toString()) { statusQueued = false; void loadStatus({ quiet: true }); }
+    if (workerRequest === request) {
+      workerRequest = null;
+      renderSummaryTime();
+      if (pageVisible()) workerTimer = window.setTimeout(loadWorker, nextDelay);
+    }
+  }
+}
+
+function refreshWorker() {
+  stopWorkerRead();
+  void loadWorker();
+}
+
+function rememberSummary(key, entry) {
+  summaryEntries.delete(key);
+  summaryEntries.set(key, entry);
+  if (summaryEntries.size > 12) summaryEntries.delete(summaryEntries.keys().next().value);
+}
+
+function renderSummaryTime() {
+  const entry = summaryEntries.get(params().toString());
+  const snapshot = entry?.snapshot;
+  if (!snapshot) {
+    $("generated-at").textContent = "—";
+    return;
+  }
+  const age = snapshot.ageSeconds + (performance.now() - snapshot.receivedAt) / 1000;
+  const time = Number.isFinite(snapshot.at) ? dateTime(snapshot.at) : "資料時間未知";
+  const label = age >= summaryStaleSeconds ? "（距快照時間已滿 1 分鐘）" : entry.showingPrevious ? "（上次結果）" : "";
+  $("generated-at").textContent = `摘要快照：${time}${label}`;
+}
+
+function renderSavedSummary() {
+  const entry = summaryEntries.get(params().toString());
+  if (entry?.snapshot) {
+    render(entry.snapshot.data);
+  } else {
+    for (const id of ["active-total", "tracked-total", "active-jobs", "failed-total", "schedule-state", "schedule-next", "schedule-last", "schedule-message"]) $(id).textContent = "—";
+    $("schedule-state").className = "badge";
+    $("schedule-detail").textContent = "請載入市場摘要查看排程。";
+    $("failures").replaceChildren();
+    $("failure-panel").hidden = true;
+    for (const [id, columns, message] of [["status-rows", 10, "尚未載入市場摘要"], ["schedule-log-rows", 7, "尚未載入紀錄"]]) {
+      const row = document.createElement("tr");
+      const cell = td(message);
+      cell.colSpan = columns;
+      row.appendChild(cell);
+      $(id).replaceChildren(row);
+    }
+  }
+  $("query-status").textContent = entry?.message || "市場摘要尚未載入。請按「載入市場摘要」查看。";
+  $("reload").textContent = entry?.refreshing ? "查看摘要更新結果" : entry?.snapshot ? "重新整理市場摘要" : "載入市場摘要";
+  renderSummaryTime();
+  updateControls();
+}
+
+async function loadStatus() {
+  if (!pageVisible() || summaryRequest) return;
+  const selected = params().toString();
+  const entry = summaryEntries.get(selected);
+  const requestedAt = performance.now();
+  if (entry && requestedAt - entry.requestedAt < 750) return;
+  const request = summaryRequest = new AbortController();
+  rememberSummary(selected, { ...entry, requestedAt });
+  updateControls();
+  $("query-status").textContent = "正在讀取市場摘要；暫停／繼續按鈕仍可使用…";
+  try {
+    const data = await jsonRequest(`/api/v1/backfill/status?${selected}${entry?.refreshing ? "" : "&refresh=true"}`, {}, 20000, request);
+    if (summaryRequest !== request || selected !== params().toString()) return;
+    if (!Array.isArray(data?.items) || !data.schedule) throw new Error("伺服器回傳的摘要格式不完整");
+    const receivedAt = performance.now();
+    const ageSeconds = Number.isFinite(data.database_cache_age_seconds) ? data.database_cache_age_seconds : 0;
+    const snapshot = data.database_cache_hit ? {
+      data, ageSeconds, receivedAt, at: Date.parse(data.generated_at) - ageSeconds * 1000,
+    } : entry?.snapshot;
+    let message = `頁面回應 ${((receivedAt - requestedAt) / 1000).toFixed(2)} 秒。`;
+    if (data.database_error) message += ` 背景資料庫查詢失敗：${data.database_error}。${snapshot ? "保留上次結果。" : "摘要尚未載入。"}`;
+    else if (data.database_refreshing) message += ` 資料庫快照在背景更新中。${snapshot ? "目前顯示上次快照。" : "尚未取得首次快照。"}請按「查看摘要更新結果」。`;
+    else if (data.database_cache_hit) message += " 快照已就緒。";
+    else message += " 摘要尚未載入。";
+    if (data.database_cache_hit && Number.isFinite(data.database_query_seconds)) message += ` 資料庫查詢 ${data.database_query_seconds.toFixed(3)} 秒。`;
+    rememberSummary(selected, { snapshot, requestedAt, refreshing: Boolean(data.database_refreshing),
+      showingPrevious: Boolean(data.database_error || data.database_refreshing || !data.database_cache_hit), message });
+  } catch (error) {
+    if (summaryRequest === request) rememberSummary(selected, { ...entry, requestedAt, showingPrevious: true,
+      message: `市場摘要讀取失敗：${error.message}${entry?.snapshot ? " 保留上次結果。" : ""}` });
+  } finally {
+    if (summaryRequest === request) {
+      summaryRequest = null;
+      renderSavedSummary();
+    }
   }
 }
 
@@ -380,33 +481,39 @@ function renderDayGaps(data) {
     : `待核日期共 ${data.total} 筆；顯示 ${data.items?.length ? data.offset+1 : 0}～${data.offset+(data.items?.length || 0)}。${summary}`;
 }
 
+function updateDayGapControls() {
+  const loading = Boolean(dayGapsRequest);
+  $("day-gaps-load").disabled = loading;
+  $("day-gaps-prev").disabled = loading || dayGapsOffset <= 0;
+  $("day-gaps-next").disabled = loading || dayGapsOffset + 200 >= dayGapsTotal;
+}
+
 async function loadDayGaps(offset = 0) {
-  if (dayGapsLoading) return;
-  dayGapsLoading = true;
-  ["day-gaps-load", "day-gaps-prev", "day-gaps-next"].forEach(id => { $(id).disabled = true; });
+  if (!pageVisible() || dayGapsRequest) return;
+  const request = dayGapsRequest = new AbortController();
+  updateDayGapControls();
   const markets = $("markets").value;
-  dayGapsMarkets = markets;
   try {
-    const data = await jsonRequest(`/api/v1/backfill/day-integrity?${new URLSearchParams({markets,limit:200,offset})}`);
-    if (markets !== $("markets").value) {
-      $("day-gaps-status").textContent = "市場篩選已變更，請重新查詢日 K 缺口。";
-      return;
-    }
+    const data = await jsonRequest(`/api/v1/backfill/day-integrity?${new URLSearchParams({markets,limit:200,offset})}`, {}, 20000, request);
+    if (dayGapsRequest !== request || markets !== $("markets").value) return;
+    dayGapsMarkets = markets;
     dayGapsOffset = data.offset;
     dayGapsTotal = Math.max(data.total, data.assessment_total || 0);
     renderDayGaps(data);
-  } catch (error) { $("day-gaps-status").textContent = `日 K 驗收清單讀取失敗：${error.message}`; }
+  } catch (error) {
+    if (dayGapsRequest === request) $("day-gaps-status").textContent = `日 K 驗收清單讀取失敗：${error.message}`;
+  }
   finally {
-    dayGapsLoading = false;
-    $("day-gaps-load").disabled = false;
-    $("day-gaps-prev").disabled = dayGapsOffset <= 0;
-    $("day-gaps-next").disabled = dayGapsOffset+200 >= dayGapsTotal;
+    if (dayGapsRequest === request) {
+      dayGapsRequest = null;
+      updateDayGapControls();
+    }
   }
 }
 
 async function runAction(path, confirmation) {
+  if (!pageVisible() || actionBusy) return;
   if (confirmation && !window.confirm(confirmation)) return;
-  if (actionBusy) return;
   actionBusy = true;
   updateControls();
   statusMessage("工作建立中，請勿重複按下按鈕…");
@@ -414,26 +521,28 @@ async function runAction(path, confirmation) {
     const data = await jsonRequest(`${path}?${params(true)}`, { method: "POST" });
     statusMessage(data.message || "操作已受理。");
     if (data.control) renderWorker(data.control);
-    // Do not keep buttons disabled while the unrelated SQL refresh runs.
-    void loadWorker();
-    void loadStatus({ quiet: true });
   } catch (error) {
     statusMessage(`操作失敗：${error.message}`, true);
   } finally {
     actionBusy = false;
     updateControls();
+    refreshWorker();
   }
 }
 
 async function prepareAllBackfill() {
-  if (actionBusy) return;
+  if (!pageVisible() || actionBusy) return;
   const confirmation = "確定重抓全部市場與週期，並在準備成功後直接開始嗎？\n\n市場：上市、上櫃、興櫃、上市零股、上櫃零股。\n週期：1m、5m、15m、60m、day、week、month。\n不採用上方篩選與自訂根數；使用現有商品主檔。\n保留既有K線，相同時間鍵更新，不清空資料庫。\n\n後端會獨占 API／腳本共用工作鎖，其他回補執行中即拒絕啟動；全部範圍準備成功才抓取。休市日可抓已完成期間，仍保留記憶體與連線保護。";
   if (!window.confirm(confirmation)) return;
   actionBusy = true;
   updateControls();
+  stopWorkerRead();
+  const check = prepareCheck = new AbortController();
   try {
     statusMessage("正在確認回補是否已停止…");
-    const worker = await jsonRequest("/api/v1/backfill/control", {}, 5000);
+    const worker = await jsonRequest("/api/v1/backfill/control", {}, 5000, check);
+    if (prepareCheck !== check) return;
+    prepareCheck = null;
     if (worker.control_version < 7 || !Number.isFinite(worker.control_version)) throw new Error("API 尚未載入互斥重抓與自動啟動；請先安全暫停並安排重啟 API，再使用此按鈕。");
     if (worker.worker_active || worker.preparation_pending || (worker.resume_pending || ["running","queued","planning","preparing"].includes(worker.state)) && !worker.pause_requested) {
       throw new Error("已有回補執行或排隊中；請先按「安全暫停」，等待工作停止後再試。");
@@ -444,18 +553,69 @@ async function prepareAllBackfill() {
     statusMessage(data.message || "完整重抓已受理；全部準備成功後自動開始，請查看目前回補進度。");
     if (data.control) renderWorker(data.control);
   } catch (error) {
-    statusMessage(`完整重抓未確認啟動：${error.message} 請查看目前回補進度；勿重複送出。`, true);
+    if (!check.signal.aborted || prepareCheck === check) {
+      statusMessage(`完整重抓未確認啟動：${error.message} 請查看目前回補進度；勿重複送出。`, true);
+    }
   } finally {
+    prepareCheck = null;
     actionBusy = false;
     updateControls();
-    void loadWorker();
-    void loadStatus({ quiet: true, force: true });
+    refreshWorker();
   }
 }
 
-$("reload").addEventListener("click", () => { void loadWorker(); void loadStatus({ force: true }); });
-$("markets").addEventListener("change", () => loadStatus());
-$("intervals").addEventListener("change", () => loadStatus());
+function summaryFilterChanged() {
+  summaryRequest?.abort();
+  summaryRequest = null;
+  renderSavedSummary();
+}
+
+function syncPageVisibility() {
+  if (pageVisible()) {
+    renderSavedSummary();
+    if (!actionBusy) refreshWorker();
+    return;
+  }
+  stopWorkerRead();
+  summaryRequest?.abort();
+  summaryRequest = null;
+  dayGapsRequest?.abort();
+  dayGapsRequest = null;
+  if (prepareCheck) {
+    prepareCheck.abort();
+    prepareCheck = null;
+    statusMessage("已取消完整重抓的狀態確認。");
+  }
+  updateControls();
+  updateDayGapControls();
+}
+
+function startPage() {
+  if (pageActive) return;
+  pageActive = true;
+  document.addEventListener("visibilitychange", syncPageVisibility);
+  syncPageVisibility();
+}
+
+function stopPage() {
+  if (!pageActive) return;
+  pageActive = false;
+  document.removeEventListener("visibilitychange", syncPageVisibility);
+  syncPageVisibility();
+}
+
+$("reload").addEventListener("click", loadStatus);
+$("markets").addEventListener("change", () => {
+  dayGapsRequest?.abort();
+  dayGapsRequest = null;
+  dayGapsMarkets = null;
+  dayGapsOffset = dayGapsTotal = 0;
+  $("day-gap-rows").replaceChildren();
+  $("day-gaps-status").textContent = "市場篩選已變更。請按「查看／更新日 K 缺口」。";
+  updateDayGapControls();
+  summaryFilterChanged();
+});
+$("intervals").addEventListener("change", summaryFilterChanged);
 $("refresh").addEventListener("click", () => runAction("/api/v1/backfill/refresh-stale", "確定要檢查並背景更新所選市場與週期嗎？執行前必須已連線群益。"));
 $("prepare-all").addEventListener("click", prepareAllBackfill);
 $("retry").addEventListener("click", () => runAction("/api/v1/backfill/retry-failed", "只會重新排入目前仍失敗的最新工作。確定繼續嗎？"));
@@ -464,8 +624,6 @@ $("continue").addEventListener("click", () => runAction("/api/v1/backfill/resume
 $("day-gaps-load").addEventListener("click", () => loadDayGaps(0));
 $("day-gaps-prev").addEventListener("click", () => loadDayGaps(dayGapsMarkets === $("markets").value ? Math.max(0, dayGapsOffset-200) : 0));
 $("day-gaps-next").addEventListener("click", () => loadDayGaps(dayGapsMarkets === $("markets").value ? dayGapsOffset+200 : 0));
-loadWorker();
-loadStatus();
-window.setInterval(loadWorker, 5000);
-// Background snapshot refreshes use this same cadence, without extra polling.
-window.setInterval(() => loadStatus({ quiet: true }), 15000);
+window.addEventListener("pagehide", stopPage);
+window.addEventListener("pageshow", startPage);
+startPage();

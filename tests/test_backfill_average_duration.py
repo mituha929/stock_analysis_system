@@ -11,7 +11,10 @@ class BackfillAverageDurationTests(unittest.TestCase):
     def snapshot(self,rows):
         repo=MySQLCandleRepository(MySQLSettings("unused",3306,"test","test","test"))
         connection=Mock(); cursor=connection.cursor.return_value
-        cursor.fetchall.side_effect=[[("candles",),("instruments",),("candle_backfill_jobs",)],[(0,len(rows))],rows]
+        cursor.fetchall.side_effect = [
+            [("candles", None), ("instruments", None), ("candle_backfill_jobs", "idx_candle_backfill_latest")],
+            [(0, len(rows))], rows,
+        ]
         with patch.object(repo,"_connector"),patch.object(repo,"_connect_database",return_value=connection),patch.object(repo,"actual_data_through",return_value={}):
             result=repo.get_backfill_dashboard_status([0],["day"],"candles","candle_backfill_jobs","instruments")
         return result["items"][(0,"day")],cursor
@@ -28,7 +31,7 @@ class BackfillAverageDurationTests(unittest.TestCase):
         self.assertEqual(item["average_fetch_sample_count"],2)
         self.assertEqual(item["tracked_symbols"],5)
         self.assertEqual(cursor.execute.call_count,3,"平均值不應新增全表查詢")
-        self.assertIn("r.rn=1",cursor.execute.call_args.args[0])
+        self.assertIn("recent.updated_at DESC,recent.id DESC LIMIT 1", cursor.execute.call_args.args[0])
 
     def test_missing_negative_and_resumed_durations_are_excluded(self):
         rows=[self.row(1,seconds=None),self.row(2,seconds=-10),self.row(3,seconds=20,attempts=2)]
@@ -45,11 +48,49 @@ class BackfillAverageDurationTests(unittest.TestCase):
         repo=MySQLCandleRepository(MySQLSettings("unused",3306,"test","test","test"))
         connection=Mock(); cursor=connection.cursor.return_value
         other=list(self.row(2,seconds=30)); other[0]=1
-        cursor.fetchall.side_effect=[[("candles",),("instruments",),("candle_backfill_jobs",)],[(0,1),(1,1)],[self.row(1,seconds=10),tuple(other)]]
+        cursor.fetchall.side_effect = [
+            [("candles", None), ("instruments", None), ("candle_backfill_jobs", None)],
+            [(0, 1), (1, 1)], [self.row(1, seconds=10), tuple(other)],
+        ]
         with patch.object(repo,"_connector"),patch.object(repo,"_connect_database",return_value=connection),patch.object(repo,"actual_data_through",return_value={}):
             items=repo.get_backfill_dashboard_status([0,1],["day"],"candles","candle_backfill_jobs","instruments")["items"]
         self.assertEqual(items[(0,"day")]["average_fetch_seconds"],10)
         self.assertEqual(items[(1,"day")]["average_fetch_seconds"],30)
+        # With no verified index older databases keep the existing ranking.
+        self.assertIn("WHERE r.rn=1", cursor.execute.call_args.args[0])
+        self.assertNotIn("FORCE INDEX", cursor.execute.call_args.args[0])
+
+    def test_latest_job_lookup_uses_existing_group_keys_and_binds_optional_joins(self):
+        for market, candles, jobs, instruments, index in (
+            (0, "candles", "candle_backfill_jobs", "instruments", "idx_candle_backfill_latest"),
+            (5, "odd_lot_candle", "odd_lot_candle_backfill_jobs", "odd_lot_instruments", "idx_backfill_latest"),
+        ):
+            with self.subTest(jobs=jobs):
+                repo = MySQLCandleRepository(MySQLSettings("unused", 3306, "test", "test", "test"))
+                connection = Mock()
+                cursor = connection.cursor.return_value
+                cursor.fetchall.side_effect = [
+                    [(candles, None), (jobs, index), (instruments, None),
+                     ("candle_batch_work", None), ("candle_check_state", None)],
+                    [], [],
+                ]
+                with patch.object(repo, "_connector"), patch.object(repo, "_connect_database", return_value=connection), \
+                        patch.object(repo, "actual_data_through", return_value={}):
+                    items = repo.get_backfill_dashboard_status([market], ["day", "week", "day"], candles, jobs, instruments)["items"]
+                sql, params = cursor.execute.call_args.args
+                self.assertEqual(set(items), {(market, "day"), (market, "week")})
+                self.assertEqual(params, ("day", "week", jobs, candles, market))
+                self.assertIn(f"SELECT recent.id FROM `{jobs}` recent", sql)
+                self.assertIn(f"FORCE INDEX (`{index}`)", sql)
+                metadata_sql = cursor.execute.call_args_list[0].args[0]
+                self.assertIn("s.is_visible='YES' AND s.sub_part IS NULL", metadata_sql)
+                self.assertIn("/*!80014 + 1 */", metadata_sql)
+                self.assertIn("JOIN LATERAL (", sql)
+                self.assertIn("JOIN `{}` j ON j.id=picked.id".format(jobs), sql)
+                self.assertIn("recent.market_no=i.market_no AND recent.interval_code=requested.interval_code", sql)
+                self.assertIn("recent.symbol=i.symbol AND recent.status<>'superseded'", sql)
+                self.assertIn("ORDER BY recent.market_no DESC,recent.interval_code DESC,recent.symbol DESC,", sql)
+                self.assertIn("recent.updated_at DESC,recent.id DESC LIMIT 1", sql)
 
     @patch("app.api.routes.MySQLCandleRepository")
     def test_status_api_exposes_average_and_sample_count(self,repository_type):

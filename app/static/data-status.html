@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>K 線資料維護</title>
   <link rel="stylesheet" href="/static/data-status.css?v=20261103-summary-details">
-  <script src="/static/data-status.js?v=20261125-run-counters" defer></script>
+  <script src="/static/data-status.js?v=20261229-summary-age" defer></script>
 </head>
 <body>
 <main>
@@ -44,7 +44,7 @@
       <select id="resume"><option value="1">斷點續傳</option><option value="0">重新排入範圍</option></select>
     </label>
     <div class="actions">
-      <button id="reload" class="secondary">重新整理</button>
+      <button id="reload" type="button" class="secondary" aria-controls="market-summary schedule-summary">載入市場摘要</button>
       <button id="refresh">更新過期資料</button>
       <button id="prepare-all" class="danger" title="獨占工作鎖；全部5市場、7週期準備成功後直接抓取，不清空資料">重抓全部資料</button>
       <button id="retry" class="danger">重試失敗工作</button>
@@ -52,7 +52,7 @@
       <button id="continue">繼續回補</button>
     </div>
     <p id="operation-status" class="status" role="status">尚未執行操作。</p>
-    <p id="query-status" class="subtle" role="status">尚未讀取資料庫狀態。</p>
+    <p id="query-status" class="subtle" role="status">市場摘要尚未載入。請按「載入市場摘要」查看。</p>
     <p id="control-status" class="subtle" role="status"></p>
     <p class="status">「重抓全部資料」不受上方篩選影響；後端獨占共用工作鎖，準備全部市場／週期後直接抓取。其他回補執行中即拒絕啟動；使用目前商品主檔、不清空既有資料。手動回補休市日亦可，僅抓已完成期間；自動排程仍依交易日規則。</p>
   </section>
@@ -64,10 +64,10 @@
     <article class="metric failed"><span>目前失敗</span><strong id="failed-total">—</strong></article>
   </section>
 
-  <section class="panel schedule-panel">
+  <section id="schedule-summary" class="panel schedule-panel">
     <div class="worker-status"><h2>目前回補進度</h2><p id="worker-state">尚無執行紀錄</p><p id="worker-detail" class="subtle">—</p><p id="day-maintenance-detail" class="subtle">交易日照常更新；完整驗收安排於休市日。</p><p id="worker-memory" class="subtle">—</p></div>
     <details><summary>最近記憶體階段紀錄（最多 32 筆）</summary><div class="table-wrap"><table><thead><tr><th>時間</th><th>階段</th><th>配置 MB</th><th>實體 MB</th><th>變化 MB</th><th>垃圾回收</th></tr></thead><tbody id="memory-rows"></tbody></table></div></details>
-    <div><h2>每日自動更新</h2><p id="schedule-detail" class="subtle">讀取排程設定中…</p></div>
+    <div><h2>每日自動更新</h2><p id="schedule-detail" class="subtle">請載入市場摘要查看排程。</p></div>
     <span id="schedule-state" class="badge">—</span>
     <dl>
       <div><dt>下次執行</dt><dd id="schedule-next">—</dd></div>
@@ -79,18 +79,18 @@
       <div class="table-wrap">
         <table>
           <thead><tr><th>開始時間</th><th>最近更新</th><th>狀態</th><th>階段</th><th>商品主檔</th><th>K 線工作</th><th>詳細資訊</th></tr></thead>
-          <tbody id="schedule-log-rows"><tr><td colspan="7">尚無自動更新紀錄</td></tr></tbody>
+          <tbody id="schedule-log-rows"><tr><td colspan="7">尚未載入紀錄</td></tr></tbody>
         </table>
       </div>
     </div>
   </section>
 
-  <section class="panel table-panel">
+  <section id="market-summary" class="panel table-panel">
     <div class="table-heading"><h2>市場與週期狀態</h2><span id="generated-at" class="subtle">—</span></div>
     <div class="table-wrap">
       <table>
         <thead><tr><th>市場</th><th>週期</th><th>已追蹤／商品</th><th>完成</th><th>最新等待</th><th>不足</th><th>執行</th><th>最後 K 標記日</th><th title="已檢查日期與最近狀態時間分開顯示；檢查不等於完整性通過">檢查與狀態更新</th><th>詳細資訊</th></tr></thead>
-        <tbody id="status-rows"><tr><td colspan="10">讀取中…</td></tr></tbody>
+        <tbody id="status-rows"><tr><td colspan="10">尚未載入市場摘要</td></tr></tbody>
       </table>
     </div>
     <p class="subtle">「最後 K 標記日」不等於檢查進度或資料完整性通過；週／月標記為期間起始日。其餘工作狀態與抓取統計可點選「詳細資訊」查看。</p>
@@ -99,7 +99,7 @@
   <section class="panel table-panel">
     <h2>日 K 最近 1,200 根完整性驗收</h2>
     <p class="subtle">交易日照常更新，不跑完整歷史驗收；週末／已確認休市日沿用每日排程時間檢查最近 1,200 根並補缺口。工作覆蓋率與每日回抓 10 根都不代表歷史完整。未知空日期保留待查證，不補造 K 線；此清單不自動輪詢。</p>
-    <div class="actions"><button id="day-gaps-load" class="secondary">查看／更新日 K 缺口</button><button id="day-gaps-prev" class="secondary">上一頁</button><button id="day-gaps-next" class="secondary">下一頁</button></div>
+    <div class="actions"><button id="day-gaps-load" class="secondary">查看／更新日 K 缺口</button><button id="day-gaps-prev" class="secondary" disabled>上一頁</button><button id="day-gaps-next" class="secondary" disabled>下一頁</button></div>
     <p id="day-gaps-status" class="subtle">請按「查看／更新日 K 缺口」。首次休市日驗收時建立清單；平日未驗收不代表缺口已解決。</p>
     <div class="table-wrap"><table><thead><tr><th>市場</th><th>商品</th><th>待核日期</th><th>狀態</th><th>原因／依據</th><th>已查次數</th><th>下次重試</th></tr></thead><tbody id="day-gap-rows"></tbody></table></div>
   </section>

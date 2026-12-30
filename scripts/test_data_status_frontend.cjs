@@ -3,88 +3,347 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
+const source = fs.readFileSync(path.join(__dirname, "../app/static/data-status.js"), "utf8");
+const pageHtml = fs.readFileSync(path.join(__dirname, "../app/static/data-status.html"), "utf8");
+const pageIds = new Set([...pageHtml.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => id));
+const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+const flush = () => new Promise(setImmediate);
 
-async function main() {
+function eventTarget() {
+  const listeners = new Map();
+  return {
+    addEventListener(name, handler) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(handler);
+    },
+    removeEventListener(name, handler) { listeners.get(name)?.delete(handler); },
+    emit(name) { return Promise.all([...(listeners.get(name) || [])].map(handler => handler({ type: name }))); },
+    listenerCount(name) { return listeners.get(name)?.size || 0; },
+  };
+}
+
+function createPage({ hidden = false, control, controlHandler, script = source } = {}) {
   const elements = new Map();
   function element(id = "") {
-    return { id, value: ["markets", "intervals"].includes(id) ? "all" : id === "target-bars" ? "1200" : "1",
-      textContent: "", disabled: false, hidden: false, children: [], handlers: {},
+    const attributes = new Map();
+    let text = "";
+    return { ...eventTarget(), id, value: ["markets", "intervals"].includes(id) ? "all" : id === "target-bars" ? "1200" : "1",
+      get textContent() { return text + this.children.map(child => child.textContent).join(""); },
+      set textContent(value) { text = String(value); this.children = []; },
+      disabled: false, hidden: false, children: [],
       classList: { toggle() {} }, append(...children) { this.children.push(...children); },
-      appendChild(child) { this.children.push(child); }, replaceChildren() { this.children = []; },
+      appendChild(child) { this.children.push(child); }, replaceChildren(...children) { text = ""; this.children = children; },
       get childElementCount() { return this.children.length; },
-      addEventListener(name, handler) { this.handlers[name] = handler; } };
+      setAttribute(name, value) { attributes.set(name, String(value)); },
+      getAttribute(name) { return attributes.get(name) ?? null; } };
   }
   const calls = [];
-  let resolveStatus;
+  const pendingSummaries = [];
   const timers = new Map();
-  const intervalTimers = new Map();
+  let now = 0;
   let nextTimer = 0;
-  let controlFixture = { control_version: 7, state: "paused", worker_active: false, pause_requested: true };
-  let prepareCount = 0;
-  let failPrepareAt = 0;
-  let holdFirstPrepare = false;
-  let releasePrepare;
-  const response = (data) => ({ ok: true, status: 200, json: async () => data });
+  const mock = { control: control ?? { control_version: 7, state: "paused", worker_active: false, pause_requested: true },
+    controlHandler, prepareCount: 0, failPrepareAt: 0, holdFirstPrepare: false, releasePrepare: null,
+    ignoreSummaryAbort: false, gapHandler: null };
+  const $ = (id) => {
+    assert(pageIds.has(id), `Missing element in data-status.html: ${id}`);
+    if (!elements.has(id)) elements.set(id, element(id));
+    return elements.get(id);
+  };
+  function timer(fn, ms, interval = null) {
+    timers.set(++nextTimer, { fn, due: now + ms, interval });
+    return nextTimer;
+  }
+  function pending(signal, queue, ignoreAbort = false) {
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(new DOMException("Aborted", "AbortError"));
+      if (!ignoreAbort) signal.addEventListener("abort", abort, { once: true });
+      queue.push({ signal, finish(data, status) {
+        signal.removeEventListener("abort", abort);
+        resolve(response(data, status));
+      } });
+    });
+  }
+  const document = { ...eventTarget(), hidden, getElementById: $, createElement: () => element() };
   const context = vm.createContext({
-    document: { getElementById(id) { if (!elements.has(id)) elements.set(id, element(id)); return elements.get(id); }, createElement: () => element() },
-    URLSearchParams, AbortController, Date, performance,
-    window: { confirm: () => true, setInterval(fn, ms) { intervalTimers.set(ms, fn); return ms; },
-      setTimeout(fn, ms) { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
-      clearTimeout(id) { timers.delete(id); } },
+    document,
+    URLSearchParams, AbortController, Date, performance: { now: () => now },
+    window: { ...eventTarget(), confirm: () => true, setInterval(fn, ms) { return timer(fn, ms, ms); },
+      setTimeout: timer, clearTimeout(id) { timers.delete(id); } },
     fetch: async (url, options) => {
-      calls.push({ url, options });
-      if (url.startsWith("/api/v1/backfill/status")) return new Promise((resolve) => { resolveStatus = resolve; });
-      if (url.startsWith("/api/v1/backfill/resume")) return response({ message: "已排入續跑", control: { state: "queued" } });
+      calls.push({ url, options, at: now });
+      if (url.startsWith("/api/v1/backfill/status")) return pending(options.signal, pendingSummaries, mock.ignoreSummaryAbort);
+      if (url === "/api/v1/backfill/control") return mock.controlHandler ? mock.controlHandler(options, pending) : response(mock.control);
+      if (url.startsWith("/api/v1/backfill/day-integrity")) return mock.gapHandler ? mock.gapHandler(options, pending) : response({ storage_ready: true, offset: 0, total: 0, items: [] });
+      if (url.startsWith("/api/v1/backfill/resume")) {
+        mock.control = { control_version: 7, state: "queued" };
+        return response({ message: "已排入續跑", control: mock.control });
+      }
+      if (url.startsWith("/api/v1/backfill/pause")) {
+        mock.control = { control_version: 7, state: "paused", pause_requested: true };
+        return response({ message: "已請求暫停", control: mock.control });
+      }
       if (url === "/api/v1/backfill/regrab-all") {
-        prepareCount += 1;
-        if (prepareCount === failPrepareAt) throw new Error("模擬準備失敗");
-        const result = response({ message: "完整重抓已受理；準備成功後直接開始", control: {state:"preparing",preparation_pending:true,preparation_done:0,preparation_total:35} });
-        if (holdFirstPrepare && prepareCount === 1) return new Promise((resolve) => { releasePrepare = () => resolve(result); });
+        mock.prepareCount += 1;
+        if (mock.prepareCount === mock.failPrepareAt) throw new Error("模擬準備失敗");
+        mock.control = {control_version:7,state:"preparing",preparation_pending:true,preparation_done:0,preparation_total:35};
+        const result = response({ message: "完整重抓已受理；準備成功後直接開始", control: mock.control });
+        if (mock.holdFirstPrepare && mock.prepareCount === 1) return new Promise((resolve) => { mock.releasePrepare = () => resolve(result); });
         return result;
       }
-      return response(controlFixture);
+      throw new Error(`Unexpected request: ${url}`);
     },
   });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "../app/static/data-status.js"), "utf8"), context);
-  await new Promise(setImmediate);
-  assert.equal(elements.get("reload").disabled, true);
-  assert.equal(elements.get("continue").disabled, false, "慢查詢不能鎖住繼續按鈕");
-  assert.equal(elements.get("pause").disabled, false);
-  await vm.runInContext('runAction("/api/v1/backfill/resume")', context);
-  assert.equal(elements.get("operation-status").textContent, "已排入續跑");
-  assert.equal(elements.get("continue").disabled, false, "POST 完成後不能等待 SQL 才解除按鈕");
-  assert.equal(calls.filter((call) => call.url.startsWith("/api/v1/backfill/status")).length, 1);
-  resolveStatus(response({ items: [], generated_at: "2026-10-15T00:00:00Z", schedule_logs: [],
-    database_query_seconds: 0.2, database_cache_hit: true, database_cache_age_seconds: 1,
-    database_refreshing: false, schedule: { state: "disabled", enabled: false, intervals: [] } }));
-  await new Promise(setImmediate);
-  await new Promise(setImmediate);
-  assert.equal(elements.get("operation-status").textContent, "已排入續跑", "狀態刷新不能蓋掉操作結果");
-  assert.match(elements.get("query-status").textContent, /快照已就緒/);
-  assert.equal(elements.get("reload").disabled, false);
-  assert.equal(calls.filter((call) => call.options.method === "POST").length, 1);
-  assert.deepEqual([...intervalTimers.keys()].sort((a, b) => a - b), [5000, 15000],
-    "保留回補控制每 5 秒、資料表格每 15 秒更新");
-  for (const cacheHit of [false, true]) {
-    const statusCalls = calls.filter((call) => call.url.startsWith("/api/v1/backfill/status")).length;
-    const refresh = intervalTimers.get(15000)();
-    resolveStatus(response({ items: [], generated_at: "2026-10-20T00:00:00Z", schedule_logs: [],
-      database_query_seconds: cacheHit ? 9.359 : 0, database_cache_hit: cacheHit,
-      database_cache_age_seconds: cacheHit ? 20 : 0, database_refreshing: true,
-      schedule: { state: "disabled", enabled: false, intervals: [] } }));
-    await refresh;
-    assert.equal(calls.filter((call) => call.url.startsWith("/api/v1/backfill/status")).length, statusCalls + 1);
-    assert.match(elements.get("query-status").textContent, /資料庫快照在背景更新中/);
-    assert.equal(timers.size, 0, "首次與已有快照的背景更新都不可排入額外輪詢；要求逾時計時器仍須清除");
-    assert.equal(elements.get("pause").disabled, false);
-    assert.equal(elements.get("continue").disabled, false);
+  vm.runInContext(script, context);
+  async function advance(milliseconds) {
+    const end = now + milliseconds;
+    await flush();
+    while (true) {
+      const next = [...timers].sort((a, b) => a[1].due - b[1].due)[0];
+      if (!next || next[1].due > end) break;
+      const [id, { fn, due, interval }] = next;
+      now = due;
+      if (interval == null) timers.delete(id);
+      else timers.get(id).due += interval;
+      fn();
+      await flush();
+    }
+    now = end;
   }
-  const workerCalls = calls.filter((call) => call.url === "/api/v1/backfill/control").length;
-  const statusCalls = calls.filter((call) => call.url.startsWith("/api/v1/backfill/status")).length;
-  await intervalTimers.get(5000)();
-  assert.equal(calls.filter((call) => call.url === "/api/v1/backfill/control").length, workerCalls + 1);
-  assert.equal(calls.filter((call) => call.url.startsWith("/api/v1/backfill/status")).length, statusCalls,
-    "控制狀態輪詢不能額外刷新資料表格");
+  return { $, elements, context, mock, calls, timers, advance, pendingSummaries, document,
+    requests: (endpoint) => calls.filter(call => call.url.split("?")[0] === `/api/v1/backfill/${endpoint}`),
+    async visibility(value) { document.hidden = value; await document.emit("visibilitychange"); await flush(); } };
+}
+
+function summary(overrides = {}) {
+  return { items: [], generated_at: "2026-12-29T03:30:00Z", schedule_logs: [],
+    database_query_seconds: 0.2, database_cache_hit: true, database_cache_age_seconds: 1, database_refreshing: false,
+    schedule: { state: "disabled", enabled: false, intervals: [] }, ...overrides };
+}
+
+async function testPolling() {
+  const scenarios = [
+    ["paused", { control: { state: "paused", pause_requested: true } }, 13],
+    ["idle", { control: { state: "idle" } }, 13],
+    ["completed", { control: { state: "completed" } }, 13],
+    ["running", { control: { state: "running", worker_active: true } }, 37],
+    ["unknown", { control: {} }, 5],
+    ["failed", { controlHandler: () => response({ detail: "離線" }, 503) }, 5],
+    ["hidden", { hidden: true }, 0],
+  ];
+  const results = [];
+  for (const [state, options, controls] of scenarios) {
+    const page = createPage(options);
+    await page.advance(180000);
+    assert.equal(page.requests("status").length, 0, state);
+    assert.equal(page.requests("day-integrity").length, 0, state);
+    assert.equal(page.requests("control").length, controls, state);
+    assert.equal(page.calls.some(call => call.options.method === "POST"), false, state);
+    assert.equal(page.timers.size, state === "hidden" ? 0 : 1, state);
+    if (state === "unknown" || state === "failed") {
+      assert.deepEqual(page.requests("control").map(call => call.at), [0, 15000, 45000, 105000, 165000]);
+      assert.match(page.$("worker-state").textContent, /未知/);
+      assert.match(page.$("control-status").textContent, /讀取失敗/);
+    }
+    results.push({ state, seconds: 180, control: controls, status: 0 });
+  }
+  console.log("180-second polling counts:", JSON.stringify(results));
+}
+
+async function testManualSummary() {
+  const page = createPage();
+  const { $, pendingSummaries, requests } = page;
+  await page.advance(0);
+  assert.equal($('active-total').textContent, "—");
+  assert.match($("status-rows").textContent, /尚未載入/);
+  assert.equal($("reload").textContent, "載入市場摘要");
+  let click = $("reload").emit("click");
+  await $("reload").emit("click");
+  assert.equal(requests("status").length, 1);
+  assert.match(requests("status")[0].url, /refresh=true$/);
+  assert.equal($("continue").disabled, false);
+  assert.equal($("pause").disabled, false);
+  pendingSummaries.shift().finish(summary({ database_cache_hit: false, database_refreshing: true }));
+  await click;
+  await $("reload").emit("click");
+  assert.equal(requests("status").length, 1, "即使回應立即完成也要擋住快速重複點擊");
+  assert.equal($("active-total").textContent, "—", "冷快取不可顯示假零筆");
+  assert.match($("query-status").textContent, /尚未取得首次快照/);
+  assert.equal($("reload").textContent, "查看摘要更新結果");
+  await page.advance(180000);
+  assert.equal(requests("status").length, 1, "背景快照建立中不可觸發額外 GET");
+  click = $("reload").emit("click");
+  assert.doesNotMatch(requests("status")[1].url, /refresh=true/, "只在使用者查看結果時，使用既有非強制 GET");
+  pendingSummaries.shift().finish(summary());
+  await click;
+  assert.match($("query-status").textContent, /快照已就緒/);
+  assert.doesNotMatch($("generated-at").textContent, /已滿 1 分鐘/);
+  await page.advance(1000);
+  click = $("reload").emit("click");
+  pendingSummaries.shift().finish(summary({ database_error: "短暫失敗" }));
+  await click;
+  assert.match($("generated-at").textContent, /上次結果/);
+  await page.advance(60000);
+  assert.match($("generated-at").textContent, /已滿 1 分鐘/);
+
+  click = $("reload").emit("click");
+  const failed = pendingSummaries.shift();
+  await page.advance(20000);
+  await click;
+  assert.equal(failed.signal.aborted, true);
+  assert.match($("query-status").textContent, /要求逾時.*保留上次結果/);
+  assert.match($("generated-at").textContent, /已滿 1 分鐘/);
+  assert.equal(requests("status").length, 4);
+
+  click = $("reload").emit("click");
+  pendingSummaries.shift().finish(summary({ database_cache_hit: false, database_error: "資料庫離線" }));
+  await click;
+  assert.match($("query-status").textContent, /資料庫離線.*保留上次結果/);
+  assert.match($("generated-at").textContent, /已滿 1 分鐘/);
+
+  await page.advance(1000);
+  page.mock.ignoreSummaryAbort = true;
+  const obsolete = $("reload").emit("click");
+  const old = pendingSummaries.shift();
+  $("markets").value = "1";
+  await $("markets").emit("change");
+  $("intervals").value = "day";
+  await $("intervals").emit("change");
+  assert.equal(old.signal.aborted, true);
+  assert.equal($("active-total").textContent, "—");
+  assert.match($("day-gaps-status").textContent, /市場篩選已變更/);
+  assert.equal(requests("status").length, 6, "快速切換篩選不可發出摘要查詢");
+  click = $("reload").emit("click");
+  assert.match(requests("status")[6].url, /markets=1&intervals=day/);
+  pendingSummaries.shift().finish(summary({ database_cache_age_seconds: 20 }));
+  await click;
+  const currentTime = $("generated-at").textContent;
+  old.finish(summary({ generated_at: "2026-01-01T00:00:00Z" }));
+  await obsolete;
+  assert.equal($("generated-at").textContent, currentTime, "舊篩選的遲到結果不可蓋掉目前畫面");
+  $("markets").value = "all";
+  $("intervals").value = "all";
+  await $("intervals").emit("change");
+  assert.match($("generated-at").textContent, /摘要快照.*已滿 1 分鐘/, "回到原篩選顯示上次快照");
+  assert.equal(requests("status").length, 7);
+  assert.equal(page.calls.some(call => call.options.method === "POST"), false, "手動摘要不能啟動或續跑抓取");
+  console.log("Manual summary: cold, cached, stale, DB error, timeout, same-click debounce and changed-scope responses passed.");
+}
+
+async function testLifecycleAndActions() {
+  const page = createPage();
+  const { $, context, requests, pendingSummaries, document, mock } = page;
+  await page.advance(0);
+  const clicking = $("reload").emit("click");
+  const summaryRead = pendingSummaries.shift();
+  assert.equal($("continue").disabled, false, "慢查詢不能鎖住繼續按鈕");
+  assert.equal($("pause").disabled, false);
+  await Promise.all([$("continue").emit("click"), $("continue").emit("click")]);
+  assert.equal(requests("resume").length, 1);
+  assert.equal($("operation-status").textContent, "已排入續跑");
+  assert.equal($("continue").disabled, false, "POST 完成後不能等待 SQL 才解除按鈕");
+  assert.equal(requests("status").length, 1, "續跑不能自動載入摘要");
+  await page.visibility(true);
+  await clicking;
+  assert.equal(summaryRead.signal.aborted, true);
+  const controls = requests("control").length;
+  await page.advance(180000);
+  assert.equal(requests("control").length, controls);
+  assert.equal(page.timers.size, 0);
+  await page.visibility(false);
+  assert.equal(requests("control").length, controls + 1);
+  assert.equal(requests("status").length, 1);
+  assert.equal($("operation-status").textContent, "已排入續跑");
+  assert.match($("query-status").textContent, /尚未載入/);
+
+  const pendingControl = [];
+  mock.controlHandler = (options, hold) => hold(options.signal, pendingControl);
+  await page.advance(15000);
+  assert.equal(pendingControl.length, 1);
+  await context.window.emit("pagehide");
+  await flush();
+  assert.equal(pendingControl[0].signal.aborted, true);
+  assert.equal(page.timers.size, 0);
+  assert.equal(document.listenerCount("visibilitychange"), 0);
+  mock.controlHandler = null;
+  await context.window.emit("pageshow");
+  await context.window.emit("pageshow");
+  await flush();
+  assert.equal(document.listenerCount("visibilitychange"), 1);
+  assert.equal(page.timers.size, 1);
+  assert.equal(requests("status").length, 1);
+
+  await $("pause").emit("click");
+  assert.equal(requests("pause").length, 1);
+  assert.match($("worker-state").textContent, /已暫停/);
+  assert.equal(requests("status").length, 1);
+  mock.gapHandler = () => response({ storage_ready:true, offset:0, total:250, items:[] });
+  await $("day-gaps-load").emit("click");
+  assert.equal(requests("day-integrity").length, 1);
+  assert.equal($("day-gaps-next").disabled, false);
+  const gapReads = [];
+  mock.gapHandler = (options, hold) => hold(options.signal, gapReads);
+  const gap = $("day-gaps-next").emit("click");
+  assert.match(requests("day-integrity")[1].url, /offset=200/);
+  await page.visibility(true);
+  await gap;
+  assert.equal(gapReads[0].signal.aborted, true);
+  await page.visibility(false);
+  assert.equal(requests("day-integrity").length, 2);
+
+  const checks = [];
+  mock.controlHandler = (options, hold) => hold(options.signal, checks);
+  const regrab = $("prepare-all").emit("click");
+  await page.visibility(true);
+  await regrab;
+  assert.equal(checks[0].signal.aborted, true);
+  assert.equal(requests("regrab-all").length, 0, "離開頁面取消前置確認，不可送出重抓 POST");
+  console.log("Lifecycle: hide and BFCache cancel pending reads, one timer on return, controls and gap paging remain manual.");
+}
+
+async function testProgressTransitions() {
+  const running = { control_version: 7, state: "running", worker_active: true, current_symbol: "2330",
+    current_market: 0, current_interval: "day", checkpoint: "2026-12-28" };
+  const page = createPage({ control: running });
+  await page.advance(0);
+  assert.match(page.$("worker-detail").textContent, /2330.*2026-12-28/);
+  page.mock.control = { ...running, current_symbol: "2454", checkpoint: "2026-12-29" };
+  await page.advance(5000);
+  assert.match(page.$("worker-detail").textContent, /2454.*2026-12-29/);
+  await page.$("pause").emit("click");
+  await flush();
+  assert.match(page.$("worker-state").textContent, /已暫停/);
+  const pausedRequests = page.requests("control").length;
+  await page.advance(14999);
+  assert.equal(page.requests("control").length, pausedRequests);
+  await page.advance(1);
+  assert.equal(page.requests("control").length, pausedRequests + 1);
+  await page.$("continue").emit("click");
+  await flush();
+  assert.match(page.$("worker-state").textContent, /已排入續跑/);
+  page.mock.control = running;
+  await page.advance(15000);
+  assert.match(page.$("worker-state").textContent, /執行中/);
+  page.mock.controlHandler = () => response({ detail: "離線" }, 503);
+  await page.advance(5000);
+  assert.match(page.$("worker-state").textContent, /未知/);
+  page.mock.controlHandler = null;
+  await page.advance(15000);
+  assert.match(page.$("worker-state").textContent, /執行中/);
+  const recoveredRequests = page.requests("control").length;
+  await page.advance(5000);
+  assert.equal(page.requests("control").length, recoveredRequests + 1);
+  assert.equal(page.requests("status").length, 0);
+  console.log("Progress transitions: live checkpoint, pause, queued resume, recovery and poll cadence verified.");
+}
+
+async function main() {
+  await testPolling();
+  await testManualSummary();
+  await testLifecycleAndActions();
+  await testProgressTransitions();
+  const { context, elements, calls, timers, mock } = createPage();
+  await flush();
   assert.equal(vm.runInContext("formatFetchDuration(47.126)",context),"47.13 秒／檔");
   assert.equal(vm.runInContext("formatFetchDuration(0)",context),"0.00 秒／檔");
   assert.equal(vm.runInContext("formatFetchDuration(null)",context),"—");
@@ -118,39 +377,51 @@ async function main() {
   vm.runInContext('renderWorker({state:"completed",worker_active:false,day_integrity_maintenance:{active:true,state:"running"}})',context);
   assert.doesNotMatch(elements.get("day-maintenance-detail").textContent,/驗收：執行中/,
     "重開後的舊 active 旗標不能冒充正在執行");
-  assert.deepEqual([...intervalTimers.keys()].sort((a,b)=>a-b),[5000,15000],"休市日驗收顯示不新增輪詢");
+  assert.equal(timers.size, 1, "休市日驗收顯示不新增輪詢");
   const item={market_no:0,market_name:"上市",interval:"60m",tracked_symbols:1,active_instruments:1,
     storage_ready:true,coverage_percent:100,job_counts:{pending:0,running:0,completed:1,failed:0,insufficient_history:0},
     average_fetch_seconds:47.126,average_fetch_sample_count:1};
   context.durationData={items:[item],generated_at:"2026-10-15T00:00:00Z",schedule_logs:[],schedule:{state:"disabled",enabled:false,intervals:[]}};
   vm.runInContext("render(durationData)",context);
-  const row=elements.get("status-rows").children[0];
-  assert.equal(row.children.length,17);
-  assert.equal(row.children[15].textContent,"47.13 秒／檔（樣本 1 檔）");
-  assert.match(row.children[15].title,/樣本 1 檔/);
+  const marketRows = elements.get("status-rows");
+  const row = marketRows.children[0];
+  const details = (label) => {
+    const entries = marketRows.children[1].children[0].children[0].children;
+    return entries.find(group => group.children[0].textContent === label)?.children[1].textContent;
+  };
+  assert.equal(row.children.length, 10);
+  assert.equal(details("平均抓取時間"), "47.13 秒／檔（樣本 1 檔）");
+  const toggle = row.children[9].children[0];
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  await toggle.emit("click");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(marketRows.children[1].hidden, false);
   delete item.average_fetch_seconds; delete item.average_fetch_sample_count;
   vm.runInContext("render(durationData)",context);
-  assert.equal(elements.get("status-rows").children[0].children[15].textContent,"—");
+  assert.equal(details("平均抓取時間"), "—（樣本 0 檔）");
   item.job_counts.pending=4;
   item.pending_phases={latest:1,catchup:1,history:2,unknown:0};
   item.checked_through="2026-10-15";item.checked_symbols=1;
   item.data_missing_symbols=1;item.unfinished_symbols=1;
+  item.data_through="2026-10-12";
   vm.runInContext("render(durationData)",context);
-  const classified=elements.get("status-rows").children[0];
-  assert.deepEqual(classified.children.slice(6,10).map(cell=>cell.textContent),["1","1","2","0"]);
-  assert.match(classified.children[2].textContent,/無 K 線 1 檔/);
-  assert.match(classified.children[12].textContent,/未結束期間 K/);
-  assert.match(classified.children[13].textContent,/2026-10-15/);
+  const classified=marketRows.children[0];
+  assert.equal(classified.children[4].textContent, "1");
+  assert.deepEqual([details("長缺口等待"), details("歷史等待"), details("待分類")], ["1", "2", "0"]);
+  assert.equal(details("無 K 線商品"), "1 檔");
+  assert.equal(classified.children[7].textContent, "2026-10-12");
+  assert.match(classified.children[7].title,/不代表已完成/);
+  assert.match(classified.children[8].textContent,/2026-10-15/);
   elements.get("target-bars").value="";
   assert.equal(vm.runInContext('params(true).has("target_bars")',context),false,"留空不可偷送 1200 蓋過週月目標");
   elements.get("target-bars").value="700";
   assert.equal(vm.runInContext('params(true).get("target_bars")',context),"700");
   item.interval="week";item.target_bars=560;
   vm.runInContext("render(durationData)",context);
-  assert.match(elements.get("status-rows").children[0].children[1].textContent,/week.*560/);
+  assert.equal(marketRows.children[0].children[1].textContent, "week");
   item.interval="month";item.target_bars=100;
   vm.runInContext("render(durationData)",context);
-  assert.match(elements.get("status-rows").children[0].children[1].textContent,/month.*100/);
+  assert.equal(marketRows.children[0].children[1].textContent, "month");
   context.workerFixture={state:"waiting_backfill",deferred:2,current_symbol:"2330",current_market:0,
     current_interval:"day",queue_phase:"history",checkpoint:"2025-01-01",next_retry_at:"2026-10-15T15:00:00Z",
     group_plan:{oldest_checked_through:"2026-10-14",suspended_symbols:1,unknown_lagging_symbols:2},
@@ -189,26 +460,26 @@ async function main() {
   await vm.runInContext("prepareAllBackfill()",context);
   assert.equal(calls.length,before,"取消確認不能送出任何要求");
   context.window.confirm = () => true;
-  controlFixture = {control_version:5,state:"paused"};
+  mock.control = {control_version:5,state:"paused"};
   before=postCount();
   await vm.runInContext("prepareAllBackfill()",context);
   assert.equal(postCount(),before,"舊API不可把忽略 force 的增量準備當成完整重抓");
   assert.match(elements.get("operation-status").textContent,/尚未載入/);
-  controlFixture = {control_version:7,state:"running",worker_active:true};
+  mock.control = {control_version:7,state:"running",worker_active:true};
   await vm.runInContext("prepareAllBackfill()",context);
   assert.equal(postCount(),before,"執行中的工作不得被重抓準備重設");
   assert.match(elements.get("operation-status").textContent,/安全暫停/);
 
-  controlFixture={control_version:7,state:"paused",worker_active:false,pause_requested:true};
+  mock.control={control_version:7,state:"paused",worker_active:false,pause_requested:true};
   elements.get("markets").value="0";elements.get("intervals").value="day";elements.get("target-bars").value="777";
-  prepareCount=0;holdFirstPrepare=true;
+  mock.prepareCount=0;mock.holdFirstPrepare=true;
   const resumeCalls=calls.filter(call=>call.url.startsWith("/api/v1/backfill/resume")).length;
   const preparing=vm.runInContext("prepareAllBackfill()",context);
   await new Promise(setImmediate);
   assert.equal(elements.get("prepare-all").disabled,true);
   await vm.runInContext("prepareAllBackfill()",context);
-  assert.equal(prepareCount,1,"重複點擊不得再準備另一批");
-  releasePrepare(); await preparing;
+  assert.equal(mock.prepareCount,1,"重複點擊不得再準備另一批");
+  mock.releasePrepare(); await preparing;
   assert.equal(preparePosts().length,1);
   for (const call of preparePosts()) {
     assert.equal(call.url.includes("?"),false,"完整重抓依系統週期設定，不偷用篩選欄位");
@@ -218,7 +489,8 @@ async function main() {
   assert.match(elements.get("operation-status").textContent,/準備成功後直接開始/);
   assert.match(elements.get("worker-detail").textContent,/獨占工作鎖.*0\/35/);
   assert.equal(elements.get("prepare-all").disabled,false);
-  holdFirstPrepare=false;prepareCount=0;failPrepareAt=1;
+  mock.control={control_version:7,state:"paused",worker_active:false,pause_requested:true};
+  mock.holdFirstPrepare=false;mock.prepareCount=0;mock.failPrepareAt=1;
   const beforeFailure=preparePosts().length;
   await vm.runInContext("prepareAllBackfill()",context);
   assert.equal(preparePosts().length-beforeFailure,1,"失敗後不可自動重送");
@@ -266,10 +538,10 @@ async function main() {
   assert.equal(elements.get("day-gap-rows").children.length,0);
   assert.match(elements.get("day-gaps-status").textContent,/尚未重新驗收，不代表資料完整/);
   assert.equal(calls.length,callsBeforeGapRender,"缺口顯示不可自動抓取、登入或排入新的輪詢");
-  assert.deepEqual([...intervalTimers.keys()].sort((a,b)=>a-b),[5000,15000]);
-  console.log("Frontend checks passed: slow read does not block controls, single in-flight read, resume feedback persists, no duplicate POST.");
-  console.log("Polling checks passed: 5-second control and 15-second status updates remain; no extra polling during initial or cached snapshot refresh.");
-  console.log("Status checks passed: 17 columns, recovery-last phases, distinct product/date counts, sample count, checked dates, memory telemetry and old API fallback.");
+  await flush();
+  assert.equal(timers.size, 1);
+  assert.equal(calls.filter(call => call.url.startsWith("/api/v1/backfill/status")).length, 0);
+  console.log("Status checks passed: main columns, expandable history and statistics, distinct product/date counts, checked dates, memory telemetry and old API fallback.");
   console.log("Regrab-all checks passed: confirmation, version/active-worker guards, one backend orchestration, no duplicate clicks/retries, no frontend resume race.");
 }
 

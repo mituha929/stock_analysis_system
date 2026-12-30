@@ -54,6 +54,164 @@ class StatusCacheTests(unittest.TestCase):
             cache.peek(index,lambda:index); cache.pending.join()
         self.assertEqual(len(cache.entries),2)
 
+    def test_cache_only_peek_never_schedules_cold_or_expired_snapshot(self):
+        clock = Mock(return_value=0.0)
+        cache = BackfillStatusCache(clock=clock)
+        loader = Mock(return_value={"count": 7})
+        self.assertEqual(cache.peek("day", force=True), (None, 0.0, False, None))
+        self.assertIsNone(cache.worker)
+
+        cache.peek("day", loader)
+        cache.pending.join()
+        self.assertEqual(cache.peek("day"), ({"count": 7}, 0.0, False, None))
+        clock.return_value = 61.0
+        for _ in range(8):
+            value, age, refreshing, error = cache.peek("day", force=True)
+            self.assertEqual((value, age, refreshing, error), ({"count": 7}, 61.0, False, None))
+            value["count"] = 0
+        loader.assert_called_once()
+        self.assertFalse(cache.loading)
+
+    def test_normal_peek_only_recomputes_at_ttl_and_returns_previous_data_during_refresh(self):
+        clock = Mock(return_value=0.0)
+        cache = BackfillStatusCache(clock=clock)
+        loader = Mock(return_value={"count": 1})
+        cache.peek("day", loader)
+        cache.pending.join()
+
+        clock.return_value = 59.999
+        self.assertEqual(cache.peek("day", loader), ({"count": 1}, 59.999, False, None))
+        loader.assert_called_once()
+        clock.return_value = 60.0
+        loader.return_value = {"count": 2}
+        self.assertEqual(cache.peek("day", loader), ({"count": 1}, 60.0, True, None))
+        cache.pending.join()
+        self.assertEqual(cache.peek("day"), ({"count": 2}, 0.0, False, None))
+        self.assertEqual(loader.call_count, 2)
+
+    def test_legacy_status_polling_amortizes_loader_work(self):
+        clock = Mock(return_value=0.0)
+        cache = BackfillStatusCache(clock=clock)
+        loader = Mock(return_value=1)
+        for timestamp in range(0, 181, 15):
+            clock.return_value = float(timestamp)
+            cache.peek("day", loader)
+            cache.pending.join()
+        self.assertEqual(loader.call_count, 4)
+
+    def test_forced_refreshes_share_work_and_have_per_key_cooldown_after_completion(self):
+        clock = Mock(return_value=10.0)
+        cache = BackfillStatusCache(clock=clock)
+        loader = Mock(return_value=1)
+        cache.peek("day", loader, force=True)
+        cache.pending.join()
+        clock.return_value = 14.999
+        for _ in range(8):
+            self.assertEqual(cache.peek("day", loader, force=True), (1, 4.999, False, None))
+        loader.assert_called_once()
+
+        clock.return_value = 15.0
+        entered, release = threading.Event(), threading.Event()
+
+        def load_again():
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return 2
+
+        loader.side_effect = load_again
+        self.assertEqual(cache.peek("day", loader, force=True), (1, 5.0, True, None))
+        try:
+            self.assertTrue(entered.wait(2))
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                calls = [executor.submit(cache.peek, "day", loader, True) for _ in range(12)]
+                self.assertTrue(all(result.result(timeout=2) == (1, 5.0, True, None) for result in calls))
+            clock.return_value = 25.0
+        finally:
+            release.set()
+            cache.pending.join()
+        self.assertEqual(cache.peek("day", loader, force=True), (2, 0.0, False, None))
+        self.assertEqual(loader.call_count, 2)
+
+    def test_timeout_keeps_previous_snapshot_and_retries_only_after_backoff_and_request(self):
+        clock = Mock(return_value=0.0)
+        cache = BackfillStatusCache(clock=clock)
+        loader = Mock(side_effect=[1, TimeoutError("test SQL timeout"), 2])
+        cache.peek("day", loader)
+        cache.pending.join()
+        clock.return_value = 60.0
+        cache.peek("day", loader)
+        cache.pending.join()
+        self.assertEqual(cache.peek("day"), (1, 60.0, False, "test SQL timeout"))
+        self.assertFalse(cache.loading)
+        clock.return_value = 74.999
+        self.assertEqual(cache.peek("day", loader, force=True), (1, 74.999, False, "test SQL timeout"))
+        clock.return_value = 75.0
+        self.assertEqual(cache.peek("day"), (1, 75.0, False, "test SQL timeout"))
+        self.assertEqual(loader.call_count, 2)
+        self.assertEqual(cache.peek("day", loader), (1, 75.0, True, "test SQL timeout"))
+        cache.pending.join()
+        self.assertEqual(cache.peek("day"), (2, 0.0, False, None))
+        self.assertEqual(loader.call_count, 3)
+
+    def test_distinct_keys_share_one_worker_and_limit_running_plus_queued_keys(self):
+        cache = BackfillStatusCache(max_entries=2, clock=lambda: 0.0)
+        entered, release = threading.Event(), threading.Event()
+
+        def first_load():
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return {"market": "board"}
+
+        first = Mock(side_effect=first_load)
+        second = Mock(return_value={"market": "odd-lot"})
+        rejected = Mock(return_value={"market": "third"})
+        cache.peek("board", first)
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertTrue(cache.peek("odd-lot", second)[2])
+            self.assertEqual(cache.peek("other", rejected), (None, 0.0, False, None))
+            self.assertEqual(cache.pending.qsize(), 1)
+            second.assert_not_called()
+            rejected.assert_not_called()
+        finally:
+            release.set()
+            cache.pending.join()
+        first.assert_called_once()
+        second.assert_called_once()
+        rejected.assert_not_called()
+        self.assertEqual(cache.peek("board")[0], {"market": "board"})
+        self.assertEqual(cache.peek("odd-lot")[0], {"market": "odd-lot"})
+
+    def test_blocking_get_cannot_start_parallel_to_dashboard_refresh(self):
+        cache = BackfillStatusCache(max_entries=2, clock=lambda: 0.0)
+        entered, release = threading.Event(), threading.Event()
+        getting, started_get = threading.Event(), threading.Event()
+
+        def first_load():
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return 1
+
+        def blocking_load():
+            started_get.set()
+            return 2
+
+        def get():
+            getting.set()
+            return cache.get("week", blocking_load)
+
+        cache.peek("day", first_load)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            result = executor.submit(get)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(getting.wait(2))
+                self.assertFalse(started_get.wait(0.05))
+            finally:
+                release.set()
+            self.assertEqual(result.result(timeout=2), (2, 0.0, False))
+        cache.pending.join()
+
     def test_actual_dates_use_one_grouped_index_query(self):
         repo=MySQLCandleRepository(MySQLSettings("unused",3306,"test","test","test"))
         connection=Mock(); cursor=connection.cursor.return_value
