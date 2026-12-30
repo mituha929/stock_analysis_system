@@ -1,43 +1,65 @@
 """Small single-flight cache for expensive read-only dashboard snapshots."""
 from collections import OrderedDict
 from copy import deepcopy
+import queue
 import threading
 import time
-import queue
+
+
+FORCED_REFRESH_COOLDOWN_SECONDS = 5
+FAILURE_RETRY_SECONDS = 15
 
 
 class BackfillStatusCache:
-    def __init__(self, ttl_seconds=5, max_entries=12):
+    def __init__(self, ttl_seconds=60, max_entries=12, *, clock=time.monotonic):
+        if max_entries < 1:
+            raise ValueError("max_entries must be positive")
         self.ttl_seconds, self.max_entries = ttl_seconds, max_entries
+        self.clock = clock
         self.entries = OrderedDict()
         self.loading = set()
         self.condition = threading.Condition()
+        self.loader_lock = threading.Lock()
         self.errors = OrderedDict()
         self.pending = queue.Queue(maxsize=max_entries)
         self.worker = None
 
-    def peek(self, key, loader, force=False):
-        """Return immediately; one background thread refreshes DB snapshots."""
+    def peek(self, key, loader=None, force=False):
+        """Read the saved snapshot immediately; only a supplied loader may queue work."""
         with self.condition:
-            now = time.monotonic()
+            now = self.clock()
             entry = self.entries.get(key)
+            age = now - entry[0] if entry is not None else 0.0
+            if entry is not None:
+                self.entries.move_to_end(key)
             failure = self.errors.get(key)
-            fresh = entry and now-entry[0] < self.ttl_seconds
-            retry = not failure or now-failure[0] >= 15
-            if (force or not fresh) and retry and key not in self.loading and len(self.loading)<self.max_entries:
-                self.loading.add(key)
-                self.pending.put_nowait((key,loader))
+            due = entry is None or age >= self.ttl_seconds or (force and age >= FORCED_REFRESH_COOLDOWN_SECONDS)
+            retry = failure is None or now - failure[0] >= FAILURE_RETRY_SECONDS
+            if loader is not None and due and retry and key not in self.loading and len(self.loading) < self.max_entries:
                 if self.worker is None or not self.worker.is_alive():
-                    self.worker = threading.Thread(target=self._refresh,name="backfill-status-reader",daemon=True)
-                    self.worker.start()
-            return (deepcopy(entry[1]) if entry else None,
-                    round(now-entry[0],3) if entry else 0.0,
-                    key in self.loading, str(failure[1]) if failure else None)
+                    worker = threading.Thread(target=self._refresh, name="backfill-status-reader", daemon=True)
+                    worker.start()
+                    self.worker = worker
+                self.loading.add(key)
+                self.pending.put_nowait((key, loader))
+            refreshing = key in self.loading
+        return (deepcopy(entry[1]) if entry is not None else None,
+                round(age, 3), refreshing, failure[1] if failure is not None else None)
+
+    def _save_snapshot(self, key, value):
+        # Store one owned copy before locking so peeks can still return during a refresh.
+        saved = deepcopy(value)
+        with self.condition:
+            self.entries[key] = (self.clock(), saved)
+            self.entries.move_to_end(key)
+            self.errors.pop(key, None)
+            if len(self.entries) > self.max_entries:
+                self.entries.popitem(last=False)
 
     def _refresh(self):
         while True:
             try:
-                key,loader = self.pending.get(timeout=30)
+                key, loader = self.pending.get(timeout=30)
             except queue.Empty:
                 with self.condition:
                     if self.pending.empty():
@@ -45,18 +67,16 @@ class BackfillStatusCache:
                         return
                 continue
             try:
-                value = loader()
-                with self.condition:
-                    self.entries[key] = (time.monotonic(),deepcopy(value))
-                    self.entries.move_to_end(key)
-                    self.errors.pop(key,None)
-                    while len(self.entries)>self.max_entries: self.entries.popitem(last=False)
+                with self.loader_lock:
+                    value = loader()
+                    self._save_snapshot(key, value)
             except Exception as error:
                 with self.condition:
                     # Keep only text, not a traceback retaining query buffers.
-                    self.errors[key] = (time.monotonic(),str(error))
+                    self.errors[key] = (self.clock(), str(error))
                     self.errors.move_to_end(key)
-                    while len(self.errors)>self.max_entries: self.errors.popitem(last=False)
+                    if len(self.errors) > self.max_entries:
+                        self.errors.popitem(last=False)
             finally:
                 with self.condition:
                     self.loading.remove(key)
@@ -65,21 +85,22 @@ class BackfillStatusCache:
 
     def get(self, key, loader):
         with self.condition:
-            while key in self.loading:
+            while True:
+                if key not in self.loading:
+                    entry = self.entries.get(key)
+                    if entry is not None:
+                        age = self.clock() - entry[0]
+                        if age < self.ttl_seconds:
+                            self.entries.move_to_end(key)
+                            return deepcopy(entry[1]), round(age, 3), True
+                    if len(self.loading) < self.max_entries:
+                        self.loading.add(key)
+                        break
                 self.condition.wait()
-            now = time.monotonic()
-            entry = self.entries.get(key)
-            if entry and now-entry[0] < self.ttl_seconds:
-                self.entries.move_to_end(key)
-                return deepcopy(entry[1]), round(now-entry[0], 3), True
-            self.loading.add(key)
         try:
-            value = loader()
-            with self.condition:
-                self.entries[key] = (time.monotonic(), deepcopy(value))
-                self.entries.move_to_end(key)
-                while len(self.entries) > self.max_entries:
-                    self.entries.popitem(last=False)
+            with self.loader_lock:
+                value = loader()
+                self._save_snapshot(key, value)
             return value, 0.0, False
         finally:
             with self.condition:

@@ -9,6 +9,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 import json
+import logging
+from time import perf_counter
 
 from app.services.backfill_policy import period_start, select_range, complete_aggregate, completed_end
 from app.services.backfill_eligibility import backfill_symbol_predicate
@@ -454,10 +456,23 @@ class MySQLCandleRepository(DailySourceReuse, InstrumentLifecycleRepository, Tra
             # GROUP BY the leftmost index prefix enables a loose index/skip
             # scan. Correlated MAX and even ORDER BY/LIMIT were verified to
             # sort/scan each symbol's bars on this installation.
+            query_started_at = datetime.now(timezone.utc)
+            query_started = perf_counter()
             cursor.execute(f"SELECT symbol,interval_code,MAX(candle_time) FROM `{candle_table}` GROUP BY symbol,interval_code")
+            latest_rows = cursor.fetchall()
+            query_elapsed_ms = (perf_counter() - query_started) * 1000
+            query_finished_at = datetime.now(timezone.utc)
+            logging.getLogger("uvicorn.error.backfill").info(
+                "backfill_last_candle_timing table=%s started_at=%s finished_at=%s elapsed_ms=%.3f rows=%d",
+                candle_table,
+                query_started_at.isoformat(timespec="milliseconds"),
+                query_finished_at.isoformat(timespec="milliseconds"),
+                query_elapsed_ms,
+                len(latest_rows),
+            )
             wanted = set(intervals)
             ends = {i:completed_end(i) for i in wanted if i in {"week","month"}}
-            for symbol,interval,latest in cursor.fetchall():
+            for symbol,interval,latest in latest_rows:
                 if interval not in wanted or latest is None:
                     continue
                 for market in eligible.get(str(symbol), ()):
@@ -471,11 +486,11 @@ class MySQLCandleRepository(DailySourceReuse, InstrumentLifecycleRepository, Tra
             return {key:dict(data_through=value,data_symbols=seen[key],unfinished_symbols=unfinished.get(key,0)) for key,value in result.items()}
 
     def get_backfill_dashboard_status(self, market_nos, intervals, candle_table, job_table, instrument_table):
-        markets, intervals = list(market_nos),list(intervals)
+        markets, intervals = list(market_nos), list(dict.fromkeys(intervals))
         if not markets or not intervals:
             raise MySQLRepositoryError("市場別與 K 線週期不可為空")
         candles,jobs,instruments = map(self._validate_table_name,(candle_table,job_table,instrument_table))
-        marks, codes = ",".join(["%s"]*len(markets)),",".join(["%s"]*len(intervals))
+        marks = ",".join(["%s"]*len(markets))
         items = {(m,i):dict(storage_ready=False,active_instruments=0,tracked_symbols=0,
             job_counts=dict(pending=0,running=0,completed=0,failed=0,insufficient_history=0,waiting_review=0),
             average_fetch_seconds=None,average_fetch_sample_count=0,
@@ -485,8 +500,21 @@ class MySQLCandleRepository(DailySourceReuse, InstrumentLifecycleRepository, Tra
             latest_status_at=None,latest_failure_symbol=None,latest_failure_error=None,latest_failure_at=None)
             for m in markets for i in intervals}
         with self.transaction() as cursor:
-            cursor.execute("SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name IN(%s,%s,%s,%s,%s)",(candles,jobs,instruments,"candle_batch_work","candle_check_state"))
-            existing = {str(r[0]) for r in cursor.fetchall()}
+            # Enable the LATERAL lookup only on MySQL versions that support it (8.0.14+).
+            cursor.execute("""SELECT t.table_name, (
+                SELECT s.index_name FROM information_schema.statistics s
+                WHERE t.table_name=%s AND s.table_schema=t.table_schema AND s.table_name=t.table_name
+                    AND 1 = 0 /*!80014 + 1 */
+                    AND s.index_name IN ('idx_backfill_latest','idx_candle_backfill_latest')
+                GROUP BY s.index_name
+                HAVING GROUP_CONCAT(s.column_name ORDER BY s.seq_in_index)='market_no,interval_code,symbol,updated_at,id'
+                    AND COUNT(*)=5 AND SUM(s.is_visible='YES' AND s.sub_part IS NULL AND s.collation='A')=5
+                ORDER BY s.index_name LIMIT 1
+            ) AS latest_index FROM information_schema.tables t
+            WHERE t.table_schema=DATABASE() AND t.table_name IN(%s,%s,%s,%s,%s)""",
+                (jobs, candles, jobs, instruments, "candle_batch_work", "candle_check_state"))
+            existing = {str(table): latest_index for table, latest_index in cursor.fetchall()}
+            latest_index = existing.get(jobs)
             ready = {candles,jobs,instruments}.issubset(existing)
             for item in items.values(): item["storage_ready"] = ready
             if instruments in existing:
@@ -499,19 +527,39 @@ class MySQLCandleRepository(DailySourceReuse, InstrumentLifecycleRepository, Tra
                 joins = (" LEFT JOIN candle_batch_work w ON w.job_table=%s AND w.job_id=j.id " if "candle_batch_work" in existing else "")
                 joins += (" LEFT JOIN candle_check_state k ON k.candle_table=%s AND k.symbol=j.symbol AND k.interval_code=j.interval_code " if "candle_check_state" in existing else "")
                 join_args = ([jobs] if "candle_batch_work" in existing else [])+([candles] if "candle_check_state" in existing else [])
-                # Rank only narrow columns; do not copy TEXT errors/OHLCV
-                # through a window-function sort twice on every refresh.
-                cursor.execute(f"""WITH ranked AS (
-                    SELECT id,market_no,symbol,interval_code,updated_at,
-                    ROW_NUMBER() OVER(PARTITION BY market_no,interval_code,symbol ORDER BY updated_at DESC,id DESC) AS rn
-                    FROM `{jobs}` WHERE market_no IN({marks}) AND interval_code IN({codes}) AND status<>'superseded'
-                ) SELECT j.market_no,j.interval_code,j.symbol,j.status,j.updated_at,j.last_error,j.id,
+                prefix = ""
+                if latest_index in {"idx_backfill_latest", "idx_candle_backfill_latest"}:
+                    # Match the complete index order for a backward scan. The first three
+                    # fields are fixed by the group, so they do not affect the tie-break.
+                    requested = " UNION ALL ".join(["SELECT %s AS interval_code"] + ["SELECT %s"] * (len(intervals) - 1))
+                    source = f"""`{instruments}` i CROSS JOIN ({requested}) requested
+                        JOIN LATERAL (
+                            SELECT recent.id FROM `{jobs}` recent FORCE INDEX (`{latest_index}`)
+                            WHERE recent.market_no=i.market_no AND recent.interval_code=requested.interval_code
+                            AND recent.symbol=i.symbol AND recent.status<>'superseded'
+                            ORDER BY recent.market_no DESC,recent.interval_code DESC,recent.symbol DESC,
+                                recent.updated_at DESC,recent.id DESC LIMIT 1
+                        ) picked ON TRUE JOIN `{jobs}` j ON j.id=picked.id"""
+                    scope = f"i.market_no IN({marks})"
+                    params = (*intervals, *join_args, *markets)
+                else:
+                    # Keep the window query if the index or LATERAL support is unavailable.
+                    codes = ",".join(["%s"] * len(intervals))
+                    prefix = f"""WITH ranked AS (
+                        SELECT id,market_no,symbol,interval_code,updated_at,
+                            ROW_NUMBER() OVER(PARTITION BY market_no,interval_code,symbol ORDER BY updated_at DESC,id DESC) AS rn
+                        FROM `{jobs}` WHERE market_no IN({marks}) AND interval_code IN({codes}) AND status<>'superseded'
+                    )"""
+                    source = (f"ranked r JOIN `{jobs}` j ON j.id=r.id "
+                              f"JOIN `{instruments}` i ON i.market_no=j.market_no AND i.symbol=j.symbol")
+                    scope = "r.rn=1"
+                    params = (*markets, *intervals, *join_args)
+                cursor.execute(f"""{prefix}
+                    SELECT j.market_no,j.interval_code,j.symbol,j.status,j.updated_at,j.last_error,j.id,
                     j.started_at,j.completed_at,j.attempt_count,{phase_field},{check_field}
-                    FROM ranked r JOIN `{jobs}` j ON j.id=r.id
-                    JOIN `{instruments}` i ON i.market_no=j.market_no AND i.symbol=j.symbol
-                    {joins}
-                    WHERE r.rn=1 AND i.is_active=TRUE AND i.category_no NOT IN(94,98)
-                    AND NOT(i.market_no=1 AND i.category_no=198) AND {backfill_symbol_predicate('i')}""",(*markets,*intervals,*join_args))
+                    FROM {source} {joins}
+                    WHERE {scope} AND i.is_active=TRUE AND i.category_no NOT IN(94,98)
+                    AND NOT(i.market_no=1 AND i.category_no=198) AND {backfill_symbol_predicate('i')}""", params)
                 failure_order = {}
                 duration_totals = {}
                 for row in cursor.fetchall():
