@@ -16,11 +16,15 @@ from app.api.alerts import router as alerts_router
 from app.api.notifications import router as notifications_router
 from app.api.rules import router as rules_router
 from app.api.saved_screeners import router as strategies_router
-from app.api.screener import router as screener_router
+from app.api.scheduled_screeners import router as scheduled_screeners_router
+from app.api.screener import router as screener_router, scan_lock
+from app.api.v3_ai_actions import router as v3_ai_actions_router
 from app.api.v3_market_data import router as v3_market_data_router
 from app.services.alert_observation import observe_alert
 from app.services.alert_service import AlertService
 from app.services.saved_screener_store import SavedScreenerStore
+from app.services.scheduled_screener import ScheduledScreenerService
+from app.services.screener_repository import ScreenerRepository
 from app.services.v3_alert_handoff import handoff_alerts
 from app.services.v3_market_data_adapter import V3CompositeStrategyStore
 from app.services.v3_watchlist import read_v1_quote, read_v1_watchlist
@@ -44,15 +48,35 @@ async def lifespan(app: FastAPI):
     handoff_alerts(path, legacy)
     app.state.alert_service = alerts
     alerts.start()
+    sched = ScheduledScreenerService(
+        path,
+        app.state.saved_screener_store,
+        scan_lock=scan_lock,
+        repository_factory=ScreenerRepository,
+        watchlist_reader=read_v1_watchlist,
+    )
+    app.state.scheduled_screener_service = sched
+    sched.start()
     try:
         yield
     finally:
+        await asyncio.to_thread(sched.stop)
         await asyncio.to_thread(alerts.stop)
 
 
 app = FastAPI(title="V3 選股、策略與提醒", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
-for router in (rules_router, screener_router, strategies_router, ai_router, alerts_router, notifications_router, v3_market_data_router):
+for router in (
+    rules_router,
+    screener_router,
+    strategies_router,
+    ai_router,
+    alerts_router,
+    notifications_router,
+    v3_market_data_router,
+    v3_ai_actions_router,
+    scheduled_screeners_router,
+):
     app.include_router(router)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 

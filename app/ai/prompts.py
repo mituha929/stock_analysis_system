@@ -21,16 +21,18 @@ rule 是單條 {field,operator,value} 或巢狀 {logic:AND或OR,rules:[...]}，�
 欄位比較使用 value:{field:欄位名稱}。例如股價高於MA20：{"field":"price","operator":">","value":{"field":"ma20"}}。
 RSI介於40到60：{"field":"rsi14","operator":"between","value":[40,60]}，between含兩端。
 MACD黃金交叉：macd_golden_cross == true；KD黃金交叉：kd_golden_cross == true。
-「高於」用 >，「至少／不低於」用 >=，「不超過」用 <=；保留使用者的 AND/OR 邏輯與明確數值。
+「高於」用 >，「至少／不低於」用 >=，「不超過」用 <=；保留使用者的 AND/OR 巢狀邏輯與明確數值。
+例如「A 或者 (B 而且 C)」必須輸出 OR([A, AND([B, C])])，禁止把內層 AND 扁平化成同一層 OR。
 一般「多頭／偏多」包含 bullish 與 strong_bullish，使用 OR；「強勢偏多」只用 strong_bullish。
 分數、RSI、KD、ADX 在0到100。股價與成交量不是機率，不能用分數冒充上漲機率。
 股價、MA、EMA、成交量、均量、量比與ATR的門檻不得為負；MACD、ROC、漲跌幅、OBV及布林通道可為負。禁止自行把超出範圍的門檻截成合法值，應回報待釐清。
 price 是所選週期最新已儲存K線收盤價。ma20、volume_ratio_20d及breakout_20d_high等以所選週期20根K線計算，只有day才是20個交易日。
-「站上」若只是位置用 >；「剛向上穿越」用 cross_above。後者需要前後兩根資料。
+臺灣股市常用均線別名（須逐字引用原詞列入 assumptions）：「五日線／5日均線」→ma5、「十日線／10日均線」→ma10、「月線／20日均線」→ma20、「季線／60日均線」→ma60、「半年線／120日均線」→ma120、「年線／240日均線」→ma240。
+「站上／之上」若只是位置用 >；「跌破」若指位置可用 <、若強調剛跌破可用 cross_below；「剛向上穿越」用 cross_above。
 未指定RSI週期時可用rsi14並記入 assumptions。其他模糊語意可採用以下建議，必須逐項記入assumptions：
-「比較強」→direction_score >= 70；「放量」→volume_ratio_20d >= 1.5；「風險不要太高」→risk_score <= 60。
+「比較強／偏強」→direction_score >= 70；「放量／成交量明顯放大」→volume_ratio_20d >= 1.5；「風險不要太高／風險不要太大／風險偏低」→risk_score <= 60；「RSI不要太高／不過熱」→rsi14 <= 70。
 assumptions 每項為 {source_text:使用者原詞,interpreted_as:明確條件}，用繁體中文說明。source_text必須逐字摘錄使用者文字，禁止改寫。明確提供的欄位和數字不是假設，不列入assumptions。
-上述三種模糊詞已有明確對應，足以建立規則，不需要額外股價或形態條件；不得因此放入unresolved_conditions。
+上述模糊詞與均線別名已有明確對應，足以建立規則，不需要額外股價或形態條件；不得因此放入unresolved_conditions。
 不支援的指標、未來價格、新聞財報條件、持股成本／損失比例、買賣百分比不能捏造欄位。
 此階段只產生技術規則，不處理市場、產業、指定股票、自選清單、排序、日期區間或新增修改刪除既有策略。
 若文字含上述不支援條件、與所選週期衝突、沒有可辨識条件、邏輯不明且無法用明確假設表達，必須把原因放入unresolved_conditions，rule=null。禁止只留下支援部分。

@@ -82,17 +82,44 @@
   document.addEventListener("DOMContentLoaded",()=>{
     const $=id=>document.getElementById(id);
     if (!$('ai-form')) return;
+    const standaloneSave = !document.body || document.body.dataset?.v3Mode === "standalone";
     const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;};
-    let editedRule=null,lastText="";
+    let editedRule=null,lastText="",activeSaveToken=null,saveBusy=false;
     const message=(text,error=false)=>{$('ai-status').textContent=text;$('ai-status').classList.toggle("error",error);};
     const checks=()=>{$('ai-confirm-scope').checked=false;$('ai-confirm-assumptions').checked=false;};
+    function clearSaveToken(reason="") {
+      activeSaveToken=null;
+      if ($('ai-save-confirm')) $('ai-save-confirm').checked=false;
+      if ($('ai-save-panel')) $('ai-save-panel').classList.add('hidden');
+      if (reason && $('ai-save-status')) $('ai-save-status').textContent=reason;
+      updateSaveButton();
+    }
+    function setSaveToken(token, sourceLabel, suggestedName="") {
+      const valid = token && typeof token === "object" && token.token_id && token.revision;
+      if (!standaloneSave || !valid || !$('ai-save-panel')) { clearSaveToken(); return; }
+      activeSaveToken=token;
+      $('ai-save-panel').classList.remove('hidden');
+      if ($('ai-save-source-badge')) $('ai-save-source-badge').textContent=sourceLabel;
+      if ($('ai-save-confirm')) $('ai-save-confirm').checked=false;
+      if ($('ai-save-name') && suggestedName) $('ai-save-name').value=suggestedName.slice(0,100);
+      if ($('ai-save-status')) $('ai-save-status').textContent='輸入策略名稱並勾選確認後，即可儲存為可重複執行的技術策略。';
+      updateSaveButton();
+    }
+    function updateSaveButton() {
+      const btn=$('ai-save-btn');
+      if (!btn) return;
+      const nameOk=Boolean($('ai-save-name')?.value?.trim());
+      const confirmed=Boolean($('ai-save-confirm')?.checked);
+      btn.disabled=saveBusy || flow.busy || flow.running || !activeSaveToken || !nameOk || !confirmed;
+    }
     const flow=new PreviewFlow(rpc,event=>{
       if (["dirty","editing","preview"].includes(event)) checks();
-      if (["dirty","editing"].includes(event)) $('ai-result').classList.add('hidden');
+      if (["dirty","editing"].includes(event)) { $('ai-result').classList.add('hidden'); clearSaveToken(); }
       if (event==="dirty") {$('ai-preview').classList.add('hidden');message("輸入／設定已變更，原確認失效，請重新解析。");}
       if (event==="editing") {message("門檻已修改，原確認失效；請按『套用修改』重新預覽。");$('ai-revise').classList.remove('hidden');}
       if (event==="preview") renderPreview(flow.preview);
       updateButtons();
+      updateSaveButton();
     });
     function updateButtons() {
       const p=flow.preview;
@@ -109,7 +136,7 @@
       if(!markets.length)throw new Error("請至少選擇一個市場。");
       if(kind==='symbols'&&!symbols.length)throw new Error("請輸入指定股票代號。");
       const sort=$('ai-sort').value==='risk'?[{field:'risk_score',direction:'asc'}]:$('ai-sort').value==='symbol'?[{field:'symbol',direction:'asc'}]:[{field:'matched_count',direction:'desc'},{field:'direction_score',direction:'desc'},{field:'risk_score',direction:'asc'}];
-      return {universe:{kind,markets,symbols,category_nos:[]},history_interval:$('ai-interval').value,candle_table:$('ai-source').value,history_bars:Number($('ai-bars').value),limit:Number($('ai-limit').value),timeout_seconds:Number($('ai-timeout').value),sort};
+      return {universe:{kind,markets,symbols,category_nos:[]},history_interval:$('ai-interval').value,candle_table:$('ai-source').value,history_bars:Number($('ai-bars').value),limit:Number($('ai-limit').value),timeout_seconds:Number($('ai-timeout').value),sort,use_previous_trading_day:Boolean($('ai-use-prev-day')?.checked)};
     }
     function tree(node,parent) {
       const box=el('div',undefined,node.kind==='group'?'ai-rule-group':'ai-rule-leaf');
@@ -138,7 +165,9 @@
       const sortNames={matched_count:'符合條件數',direction_score:'技術方向分數',risk_score:'風險分數',symbol:'代號'};
       $('ai-scope').textContent=`範圍：${s.universe.markets.map(m=>names[m]).join('、')}；${s.universe.kind==='symbols'?s.universe.symbols.join('、'):s.universe.kind==='watchlist'?`固定自選股：${(p.resolved_watchlist||[]).join('、')}`:'選定市場'}；${{day:'日',week:'週',month:'月'}[s.history_interval]} K；資料表 ${s.candle_table}；分析 ${s.history_bars} 根，最多顯示 ${s.limit} 檔；排序 ${s.sort.map(x=>`${sortNames[x.field]||x.field}${x.direction==='asc'?'由小到大':'由大到小'}`).join(' → ')}`;
       if(isStockIntent(p)){const a=stockAnalysis(p);$('ai-scope').textContent=`本次僅分析 ${a.symbol||'尚未確認的代號'} 的${actionNames[p.intent]}條件；在所選市場核對商品名稱；${{day:'日',week:'週',month:'月'}[s.history_interval]} K，使用最近 ${s.history_bars} 根完整期間。觀察策略：${a.strategy.name}。${a.strategy.logic_description||''}${a.strategy.note}`;}
-      $('ai-policy').textContent=`預覽時最近已完成期間至 ${p.data_policy.expected_period_end}。執行會再次核對完整期間與資料日期；歷史連續性不保證。`;
+      const policyNote = p.data_policy?.note ? ` ${p.data_policy.note}` : '';
+      const readyHint = p.data_policy?.day_ready_time ? `（日 K 盤後更新門檻 ${p.data_policy.day_ready_time}）` : '';
+      $('ai-policy').textContent=`預覽時最近已完成期間至 ${p.data_policy.expected_period_end}${readyHint}。${policyNote}執行會再次核對完整期間與資料日期；歷史連續性不保證。`;
       $('ai-unresolved').replaceChildren();
       for(const issue of p.unresolved_conditions||[])$('ai-unresolved').append(el('p',issue));
       if(p.status==='needs_clarification'&&!isStockIntent(p)) {
@@ -157,13 +186,39 @@
       editedRule=clone(p.rule);$('ai-editor').replaceChildren();$('ai-editor').className='ai-thresholds';if(p.rule&&!isStockIntent(p))editor(editedRule);
       $('ai-revise').classList.add('hidden');$('ai-rule-json').textContent=JSON.stringify(p.rule,null,2);
       $('ai-expiry').textContent=p.expires_at?`確認版本 ${p.revision.slice(0,12)}，至 ${new Date(p.expires_at).toLocaleString('zh-TW',{timeZone:'Asia/Taipei'})} 有效；單次使用，重啟服務後失效。`:'尚未取得可執行版本。';
+      if (!isStockIntent(p) && p.status==='draft' && p.save_token) {
+        setSaveToken(p.save_token, '技術策略 · 預覽儲存', `AI－${String(p.original_text||'策略').trim().slice(0,24)}`);
+      } else {
+        clearSaveToken();
+      }
       message(p.status==='draft'?'請核對白話條件與全部假設，再勾選確認。':'有未解決條件，目前不能開始選股。',p.status!=='draft');
+    }
+    function renderFallbackControl(fallbackDate) {
+      const box=$('ai-result-fallback');
+      if (!box) return;
+      box.replaceChildren();
+      if (!fallbackDate || !$('ai-use-prev-day')) return;
+      const btn=el('button',`今日資料尚未到齊，改用前一交易日（${fallbackDate}）重新預覽`,'secondary');
+      btn.type='button';
+      btn.addEventListener('click',async()=>{
+        try {
+          $('ai-use-prev-day').checked=true;
+          flow.dirty();
+          message(`已切換改用前一交易日（${fallbackDate}），正在重新預覽（不會自動執行）…`);
+          const text=$('ai-text').value.trim();
+          const config=settings();
+          await flow.parse({text,history_interval:config.history_interval,settings:config});
+        } catch(e) { message(e.message,true); }
+      });
+      box.append(btn);
     }
     function renderResult(result) {
       if(isStockIntent(result)){renderEntryResult(result);return;}
       $('ai-detail-heading').textContent='排除與資料狀態';
       $('ai-result').classList.remove('hidden');$('ai-result-title').textContent=result.complete?'掃描完成（不代表每檔資料可用）':'部分完成：不是全市場排名';
       $('ai-result-summary').replaceChildren();
+      const staleFallback=(result.excluded||[]).find(x=>x.status==='stale_data'&&x.can_fallback_to_previous_day&&x.fallback_period_end);
+      renderFallbackControl(staleFallback?.fallback_period_end||null);
       $('ai-result-summary').append(el('p',`已處理 ${result.processed_count}/${result.universe_count} 檔；可分析 ${result.analyzed_count} 檔；符合 ${result.matched_count} 檔；顯示 ${result.returned_count} 檔；尚未處理 ${(result.remaining_symbols||[]).length} 檔。`));
       if(!result.complete)$('ai-result-summary').append(el('p','掃描尚未完成；排名僅涵蓋已處理且資料可用的股票。','warning'));
       if(result.truncated)$('ai-result-summary').append(el('p','已達顯示筆數限制，其他符合股票未在表格列出；這與掃描未完成不同。'));
@@ -176,6 +231,7 @@
       const labels={missing_data:'無資料',insufficient_data:'資料不足',stale_data:'資料過期／個股狀態待確認',unverified_period:'完整期間未確認',not_matched:'不符合',prefiltered:'預篩排除',analysis_error:'分析錯誤',outside_universe:'不在範圍'};
       for(const item of result.excluded||[])$('ai-result-excluded').append(el('p',`${item.symbol}｜${labels[item.status]||item.status}｜${item.latest_candle_at||'無完整 K 線日期'}｜${item.reasons.join('；')}`));
       if(result.remaining_symbols?.length)$('ai-result-excluded').append(el('p',`尚未處理：${result.remaining_symbols.join('、')}`));
+      if(!(result.excluded?.length)&&!(result.remaining_symbols?.length))$('ai-result-excluded').append(el('p','本次掃描沒有被排除或資料不足的股票。','hint'));
       $('ai-result-json').textContent=JSON.stringify(result,null,2);
     }
     function renderEntryResult(result) {
@@ -183,6 +239,7 @@
       $('ai-detail-heading').textContent='觀察重點與資料狀態';
       $('ai-result-title').textContent=`${result.symbol} ${result.name||''}｜單股${actionNames[result.intent]}條件觀察`;
       $('ai-result-summary').replaceChildren();
+      renderFallbackControl(result.data_status==='stale_data'&&result.can_fallback_to_previous_day?result.fallback_period_end:null);
       $('ai-result-summary').append(el('p',result.summary));
       const meaning=result.strategy.user_explanation;
       if(meaning){$('ai-result-summary').append(el('p',meaning.purpose));if(result.assessment==='conditions_met')$('ai-result-summary').append(el('p',meaning.when_met));else if(result.assessment==='conditions_not_met')$('ai-result-summary').append(el('p',meaning.when_not_met));}
@@ -223,7 +280,36 @@
     $('ai-form').addEventListener('submit',async event=>{event.preventDefault();try{if(!$('ai-form').reportValidity())return;const text=$('ai-text').value.trim();if(!text)throw new Error('請輸入完整條件。');if(lastText&&lastText!==text){$('ai-history-panel').classList.remove('hidden');$('ai-history').append(el('li',lastText));}lastText=text;flow.dirty();message('解析與驗證中；不會自動執行選股…');const config=settings();await flow.parse({text,history_interval:config.history_interval,settings:config});}catch(e){message(e.message,true);}});
     $('ai-revise').addEventListener('click',async()=>{try{message('驗證修改後的條件中…');await flow.revise(editedRule);}catch(e){message(e.message,true);}});
     ['ai-confirm-scope','ai-confirm-assumptions'].forEach(id=>$(id).addEventListener('change',updateButtons));
-    $('ai-execute').addEventListener('click',async()=>{try{updateButtons();if($('ai-execute').disabled)return;message(isStockIntent(flow.preview)?'正在讀取單股完整 K 線並整理觀察證據；模型會於使用後卸載，首次載入可能較久。':'正在唯讀掃描 MySQL，請勿重複送出；沒有虛構百分比進度。');const answer=await flow.execute({text:$('ai-text').value.trim(),settings:settings(),confirmed:true,assumptions_confirmed:true});checks();if(answer.outdated){message('原確認版本已執行完成，但輸入已變更；未把舊結果套用至目前條件。');return;}renderResult(answer.result);message(isStockIntent(answer.result)?'單股觀察已完成，請查看資料狀態與條件；如需再次分析，請重新預覽及確認。':answer.result.complete?'掃描完成；如需再次執行，請重新預覽及確認。':'掃描部分完成，請查看尚未處理名單；不會自動重試。');}catch(e){message(e.message,true);}finally{updateButtons();}});
+    if ($('ai-save-name')) $('ai-save-name').addEventListener('input',updateSaveButton);
+    if ($('ai-save-confirm')) $('ai-save-confirm').addEventListener('change',updateSaveButton);
+    if ($('ai-save-btn')) $('ai-save-btn').addEventListener('click',async()=>{
+      if (!activeSaveToken || saveBusy) return;
+      const name=($('ai-save-name')?.value||'').trim();
+      const description=($('ai-save-description')?.value||'').trim();
+      if (!name || !$('ai-save-confirm')?.checked) return;
+      saveBusy=true;updateSaveButton();
+      if ($('ai-save-status')) $('ai-save-status').textContent='正在儲存 AI 策略…';
+      try {
+        const saved=await rpc('/save-strategy',{
+          token_id:activeSaveToken.token_id,
+          revision:activeSaveToken.revision,
+          name,
+          description,
+          confirmed:true,
+        });
+        const strategy=saved.strategy||saved;
+        activeSaveToken=null;
+        if ($('ai-save-confirm')) $('ai-save-confirm').checked=false;
+        if ($('ai-save-status')) $('ai-save-status').textContent=`已儲存技術策略「${strategy.name}」（rev ${strategy.revision}）；可至「儲存策略」分頁重執行、修改或設定排程，不再呼叫 Ollama。`;
+        if (typeof window.v3RefreshSaved==='function') window.v3RefreshSaved();
+      } catch(e) {
+        if (e.code==='preview_changed'||e.code==='preview_expired') activeSaveToken=null;
+        if ($('ai-save-status')) $('ai-save-status').textContent=`儲存失敗：${e.message}`;
+      } finally {
+        saveBusy=false;updateSaveButton();
+      }
+    });
+    $('ai-execute').addEventListener('click',async()=>{try{updateButtons();if($('ai-execute').disabled)return;message(isStockIntent(flow.preview)?'正在讀取單股完整 K 線並整理觀察證據；模型會於使用後卸載，首次載入可能較久。':'正在唯讀掃描 MySQL，請勿重複送出；沒有虛構百分比進度。');const answer=await flow.execute({text:$('ai-text').value.trim(),settings:settings(),confirmed:true,assumptions_confirmed:true});checks();if(answer.outdated){message('原確認版本已執行完成，但輸入已變更；未把舊結果套用至目前條件。');return;}renderResult(answer.result);if(!isStockIntent(answer.result)&&answer.result.save_token){setSaveToken(answer.result.save_token,'技術策略 · 執行後儲存',`AI－${String($('ai-text').value||'策略').trim().slice(0,24)}`);}else{clearSaveToken();}message(isStockIntent(answer.result)?'單股觀察已完成，請查看資料狀態與條件；如需再次分析，請重新預覽及確認。':answer.result.complete?'掃描完成；如需再次執行，請重新預覽及確認。':'掃描部分完成，請查看尚未處理名單；不會自動重試。');}catch(e){message(e.message,true);}finally{updateButtons();updateSaveButton();}});
     setInterval(updateButtons,1000);
   });
 })();

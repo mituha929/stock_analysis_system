@@ -60,7 +60,15 @@ def input_issues(text, settings):
     if "上櫃零股" in text: requested.discard(1)
     if requested-set(settings.universe.markets):
         issues.append("文字提及的市場與範圍選項不一致；請先修改選項或需求，不會自動覆寫。")
-    periods={p for pattern,p in ((r"日[線Kk]|日\s*K", "day"),(r"[週周][線Kk]|[週周]\s*K","week"),(r"月[線Kk]|月\s*K","month")) if re.search(pattern,text)}
+    # Distinguish Taiwan moving-average alias 「月線」(MA20) and 「N日線」(MA5/10/20/60)
+    # from explicit K-line timeframe requests (月K / 週線RSI / 日K).
+    _MA_MONTH_CTX = r"(?:站上|突破|高於|大於|超過|低於|小於|跌破|穿越|交叉|守住|回測|貼近|接近|比較|收在)\s*月線|月線\s*(?:之上|上方|之下|下方|上|下|以上|以下|支撐|壓力|均線|多頭|空頭|黃金交叉|死亡交叉|往上|往下|高於|低於|大於|小於)"
+    text_for_period = re.sub(_MA_MONTH_CTX, " ", text)
+    periods={p for pattern,p in (
+        (r"(?<![0-9一二三四五六七八九十廿])日線|日\s*[Kk]", "day"),
+        (r"[週周][線Kk]|[週周]\s*[Kk]", "week"),
+        (r"月線|月\s*[Kk]", "month"),
+    ) if re.search(pattern, text_for_period)}
     if periods-{settings.history_interval} or re.search(r"\d+\s*分[鐘Kk線]",text):
         issues.append("文字與所選 K 線週期不一致或混用週期；第一版只支援單一日／週／月 K。")
     if settings.universe.kind!="symbols" and re.search(r"(?:股票|代號|指定)\s*\d{4,6}|^\s*\d{4,6}[A-Z]?\s",text):

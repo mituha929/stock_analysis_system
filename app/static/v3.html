@@ -6,9 +6,9 @@
   <title>V3 功能驗證台 · 股票分析</title>
   <link rel="stylesheet" href="/static/v3.css?v=20260915">
   <link rel="stylesheet" href="/static/v3-components.css?v=20260915">
-  <script src="/static/v3.js?v=standalone-alerts" defer></script>
-  <link rel="stylesheet" href="/static/v3-ai.css?v=20261030-stock-actions1">
-  <script src="/static/v3-ai.js?v=20261030-stock-actions1" defer></script>
+  <script src="/static/v3.js?v=20261231-v316-fix2" defer></script>
+  <link rel="stylesheet" href="/static/v3-ai.css?v=20261231-v316-fix2">
+  <script src="/static/v3-ai.js?v=20261231-v316-fix2" defer></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -21,6 +21,7 @@
       <button class="nav-item" data-view="screener"><span>05</span>選股與排序</button>
       <button class="nav-item" data-view="saved"><span>06</span>儲存策略</button>
       <button class="nav-item" data-view="ai"><span>07</span>AI 選股</button>
+      <button class="nav-item standalone-only hidden" data-view="composite"><span>08</span>籌碼基本面</button>
     </nav>
     <div class="sidebar-links"><a href="/dashboard" data-v1-link>技術分析</a><a href="/data-status" data-v1-link>資料維護</a><a href="/notifications">通知中心</a><a href="/docs">API 文件</a></div>
   </aside>
@@ -35,7 +36,7 @@
 
     <section class="view active" data-page="overview">
       <div class="hero panel">
-        <div><span class="version-pill">V3.1 — V3.6</span><h2>從一條規則，驗證完整流程</h2><p>先測試單股條件，再建立提醒、掃描市場、排序結果，最後把設定保存成可重複執行的策略。</p></div>
+        <div><span class="version-pill">V3.1 — V3.16</span><h2>從一條規則，到 AI 策略、提醒與定期排程</h2><p>先測試單股條件，再建立提醒、掃描市場、排序結果，並可透過自然語言建立／修改策略、設定定期掃描與籌碼基本面複合選股。</p></div>
         <button id="start-validation" class="primary">開始驗證規則</button>
       </div>
       <div class="metric-grid">
@@ -51,6 +52,9 @@
           <i>→</i><button data-view="alerts"><b>V3.3</b><span>提醒引擎</span><small>確認基準、觸發與冷卻</small></button>
           <i>→</i><button data-view="notifications"><b>V3.4</b><span>通知系統</span><small>確認未讀與通知紀錄</small></button>
           <i>→</i><button data-view="screener"><b>V3.5–3.6</b><span>選股與排序</span><small>確認預篩、規則與排名</small></button>
+          <i>→</i><button data-view="ai"><b>V3.7–3.14</b><span>AI 選股與儲存</span><small>預覽確認、單股觀察與儲存</small></button>
+          <i>→</i><button data-view="saved"><b>V3.12 / 3.15</b><span>修改與定期排程</span><small>自然語言修改與新符合通知</small></button>
+          <i class="standalone-only hidden">→</i><button class="standalone-only hidden" data-view="composite"><b>籌碼基本面</b><span>複合條件選股</span><small>技術面＋營收／法人／財報</small></button>
         </div>
       </div>
       <div class="panel section-panel">
@@ -72,11 +76,37 @@
         </form>
         <div class="panel result-panel"><div class="section-heading"><h3>測試結果</h3><span id="rule-badge" class="status-badge idle">等待執行</span></div><div id="rule-summary" class="result-empty">設定條件後按「執行單股測試」。</div><details><summary>查看原始 API 回傳</summary><pre id="rule-raw">—</pre></details></div>
       </div>
-      <dialog id="fields-dialog"><div class="dialog-heading"><h3>規則欄位白名單</h3><button data-close-dialog aria-label="關閉">×</button></div><div id="fields-list" class="field-list"></div></dialog>
     </section>
 
     <section class="view" data-page="alerts">
-      <div class="page-intro"><div><p class="eyebrow">V3.3</p><h2>提醒監控</h2><p>建立提醒後，第一次有效檢查只建立基準；之後 False → True 才產生事件。</p></div><button id="refresh-alerts" class="secondary">重新整理</button></div>
+      <div class="page-intro"><div><p class="eyebrow">V3.3 / V3.13</p><h2>提醒監控</h2><p>建立提醒後，第一次有效檢查只建立基準；之後 False → True 才產生事件。</p></div><button id="refresh-alerts" class="secondary">重新整理</button></div>
+      <div id="ai-alert-panel" class="panel form-panel standalone-only hidden">
+        <div class="section-heading"><h3>V3.13 自然語言建立提醒（先預覽再確認）</h3><span class="read-only">不自動建立 · 唯讀主檔</span></div>
+        <form id="ai-alert-form">
+          <label>用自然語言描述提醒條件<textarea id="ai-alert-text" rows="2" maxlength="1000" required placeholder="例如：當台積電 MACD 黃金交叉，而且成交量超過 20 日均量 1.5 倍時提醒我"></textarea></label>
+          <div class="form-grid three">
+            <label>指定股票代號（選填，可解決同名歧義）<input id="ai-alert-symbol" placeholder="例如 2330"></label>
+            <label>提醒名稱（選填，留空自動產生）<input id="ai-alert-name" maxlength="100" placeholder="留空由系統命名"></label>
+            <label>冷卻（秒，預設 300）<input id="ai-alert-cooldown" type="number" value="300" min="0"></label>
+          </div>
+          <div class="form-actions"><button type="submit" id="ai-alert-preview-btn" class="primary">解析提醒條件並預覽</button></div>
+        </form>
+        <p id="ai-alert-status" class="hint" role="status" aria-live="polite">尚未解析；確認前不會建立任何提醒。</p>
+        <div id="ai-alert-preview-box" class="v3-subpanel hidden">
+          <h4>提醒預覽確認</h4>
+          <p id="ai-alert-meta"></p>
+          <div id="ai-alert-candidates" class="button-row"></div>
+          <div id="ai-alert-unresolved" role="alert"></div>
+          <div id="ai-alert-explanation"></div>
+          <ul id="ai-alert-assumptions"></ul>
+          <div id="ai-alert-warnings"></div>
+          <label class="check"><input type="checkbox" id="ai-alert-confirm-check">我已核對股票代號、規則條件、資料來源與冷卻秒數</label>
+          <div class="form-actions">
+            <button type="button" id="ai-alert-confirm-btn" class="primary" disabled>確認建立提醒</button>
+            <button type="button" id="ai-alert-cancel-btn" class="secondary">取消預覽</button>
+          </div>
+        </div>
+      </div>
       <div class="two-column narrow-right">
         <form id="alert-form" class="panel form-panel">
           <h3>建立提醒</h3>
@@ -113,7 +143,7 @@
     </section>
 
     <section class="view" data-page="ai">
-      <div class="page-intro"><div><p class="eyebrow">V3.10 / V3.11</p><h2>先看懂條件，再確認選股</h2><p>這是引導式操作，不是完整多輪聊天。請寫出完整技術條件；不保證獲利，不建立提醒、不儲存策略或下單。</p></div><span class="read-only">唯讀 MySQL · 本機 Ollama</span></div>
+      <div class="page-intro"><div><p class="eyebrow">V3.10 / V3.11 / V3.14</p><h2>先看懂條件，再確認選股或儲存策略</h2><p>這是引導式操作，不是完整多輪聊天。請寫出完整技術條件；不保證獲利，不自動下單。確認後的選股規則可儲存為策略重複使用。</p></div><span class="read-only">唯讀 MySQL · 本機 Ollama</span></div>
       <form id="ai-form" class="panel form-panel">
         <label>這次想找什麼股票？<textarea id="ai-text" rows="3" maxlength="2000" required placeholder="例如：2454 是否可以買進／賣出／加碼／減碼（每次選一種）。會先預覽對應的觀察策略，等你確認後才讀取資料與解讀；也可輸入完整技術選股條件。"></textarea></label>
         <details><summary>不熟悉指標？先看三種研究方向</summary><p>近期偏強：觀察價格是否高於均線。回檔觀察：價格可能仍在長期均線上方，但低於短期均線；不表示一定會反彈。公司是否獲利：需要財報，目前不支援。</p><div class="button-row"><button type="button" class="secondary" data-ai-example="股價高於MA20，且RSI不超過70">試填均線觀察範例</button><button type="button" class="secondary" data-ai-example="股價高於MA60，且股價低於MA5">試填回檔觀察範例</button></div><p>範例是可修改的研究條件，不是買賣建議或獲利承諾。</p></details>
@@ -124,6 +154,7 @@
           <label>分析週期<select id="ai-interval"><option value="day">日 K</option><option value="week">週 K</option><option value="month">月 K</option></select></label>
         </div>
         <fieldset id="ai-markets"><legend>市場（不由模型猜測）</legend><label class="check"><input type="checkbox" name="ai-market" value="0" checked>上市</label><label class="check"><input type="checkbox" name="ai-market" value="1" checked>上櫃</label><label class="check"><input type="checkbox" name="ai-market" value="4">興櫃</label><label class="check"><input type="checkbox" name="ai-market" value="5" disabled>上市零股</label><label class="check"><input type="checkbox" name="ai-market" value="6" disabled>上櫃零股</label></fieldset>
+        <label class="check"><input type="checkbox" id="ai-use-prev-day">改用前一交易日資料執行（日 K 盤後更新門檻 17:30 後若今日資料未到齊，可勾選並重新預覽確認）</label>
         <p id="ai-source-note" class="hint">使用已儲存的完整期間，不會登入群益或啟動回補；分鐘 K 待後續驗證。</p>
         <details><summary>分析與排序設定（修改後須重新確認）</summary><div class="form-grid four"><label>分析根數<input id="ai-bars" type="number" value="360" min="20" max="2000" required></label><label>最多顯示<input id="ai-limit" type="number" value="20" min="1" max="1000" required></label><label>掃描預算（秒）<input id="ai-timeout" type="number" value="120" min="1" max="300" required></label><label>排序<select id="ai-sort"><option value="default">條件數、方向分數、風險分數</option><option value="risk">風險分數由低到高</option><option value="symbol">股票代號</option></select></label></div><p>分析根數不是資料庫儲存上限。分數不是勝率，僅代表目前技術條件。</p></details>
         <button type="submit" id="ai-parse" class="primary">解析條件並預覽</button>
@@ -141,17 +172,114 @@
         <button type="button" id="ai-execute" class="primary" disabled>確認條件並開始選股</button>
         <details><summary>進階：驗證後的 Rule JSON（唯讀）</summary><pre id="ai-rule-json"></pre></details>
       </section>
-      <section id="ai-result" class="panel result-panel hidden" aria-label="AI 選股與單股分析結果"><h3 id="ai-result-title">選股結果</h3><div id="ai-result-summary"></div><div id="ai-result-items" class="table-wrap"></div><h4 id="ai-detail-heading">排除與資料狀態</h4><div id="ai-result-excluded"></div><details><summary>完整執行回應與本次確認版本</summary><pre id="ai-result-json"></pre></details></section>
+      <section id="ai-save-panel" class="panel form-panel hidden" aria-label="V3.14 儲存 AI 策略">
+        <div class="section-heading"><h3>V3.14 將此 AI 規則儲存為策略</h3><span id="ai-save-source-badge" class="revision">技術策略</span></div>
+        <p id="ai-save-hint" class="hint">儲存後會保存驗證過的結構化條件與範圍，日後重執行不再呼叫 Ollama。</p>
+        <div class="form-grid two">
+          <label>策略名稱<input id="ai-save-name" maxlength="100" placeholder="例如：AI－放量突破低風險"></label>
+          <label>策略說明（選填）<input id="ai-save-description" maxlength="2000" placeholder="記錄這組 AI 條件的用途"></label>
+        </div>
+        <label class="check"><input type="checkbox" id="ai-save-confirm">我已確認要將目前這組規則儲存為固定策略</label>
+        <div class="form-actions"><button type="button" id="ai-save-btn" class="secondary" disabled>儲存為策略</button></div>
+        <p id="ai-save-status" class="hint" role="status" aria-live="polite"></p>
+      </section>
+      <section id="ai-result" class="panel result-panel hidden" aria-label="AI 選股與單股分析結果"><h3 id="ai-result-title">選股結果</h3><div id="ai-result-summary"></div><div id="ai-result-fallback" class="button-row"></div><div id="ai-result-items" class="table-wrap"></div><h4 id="ai-detail-heading">排除與資料狀態</h4><div id="ai-result-excluded"></div><details><summary>完整執行回應與本次確認版本</summary><pre id="ai-result-json"></pre></details></section>
     </section>
 
     <section class="view" data-page="saved">
-      <div class="page-intro"><div><p class="eyebrow">SAVED SCREENER</p><h2>儲存選股策略</h2><p>保存目前選股設定，之後以策略 ID 重新讀取當前 MySQL 資料並執行。</p></div><button id="refresh-saved" class="secondary">重新整理</button></div>
+      <div class="page-intro"><div><p class="eyebrow">SAVED SCREENER · V3.12 / V3.15</p><h2>儲存選股策略</h2><p>保存目前選股設定，之後以策略 ID 重新讀取當前 MySQL 資料並執行；獨立服務支援自然語言修改與定期自動排程。</p></div><button id="refresh-saved" class="secondary">重新整理</button></div>
       <form id="saved-form" class="panel form-panel inline-save"><input id="saved-id" type="hidden"><input id="saved-revision" type="hidden"><label>策略名稱<input id="saved-name" required maxlength="100" placeholder="例如：低風險偏多"></label><label>說明<input id="saved-description" maxlength="2000" placeholder="記錄這組條件的用途"></label><div class="form-actions"><button type="button" id="cancel-edit" class="secondary hidden">取消編輯</button><button type="submit" class="primary"><span id="save-button-label">儲存目前選股設定</span></button></div></form>
+      <section id="ai-modify-panel" class="panel form-panel hidden" aria-label="V3.12 自然語言修改策略">
+        <div class="section-heading"><h3>V3.12 自然語言修改既有策略</h3><button type="button" id="ai-modify-close" class="text-button">關閉</button></div>
+        <p id="ai-modify-target" class="hint"></p>
+        <form id="ai-modify-form">
+          <label>輸入修改指令<textarea id="ai-modify-instruction" rows="2" maxlength="1000" required placeholder="例如：再加上 RSI 不要超過 70、把風險放寬一點、移除成交量條件"></textarea></label>
+          <div class="form-actions"><button type="submit" id="ai-modify-preview-btn" class="primary">產生修改前／後對照預覽</button></div>
+        </form>
+        <p id="ai-modify-status" class="hint" role="status" aria-live="polite"></p>
+        <div id="ai-modify-preview-box" class="v3-subpanel hidden">
+          <div id="ai-modify-unresolved" role="alert"></div>
+          <div class="diff-grid">
+            <div class="diff-col"><h4>修改前條件</h4><div id="ai-modify-before"></div></div>
+            <div class="diff-col"><h4>修改後條件</h4><div id="ai-modify-after"></div></div>
+          </div>
+          <h4>白話變更摘要</h4>
+          <ul id="ai-modify-diff-list"></ul>
+          <h4>採用的假設</h4>
+          <ul id="ai-modify-assumptions"></ul>
+          <div id="ai-modify-warnings"></div>
+          <label class="check"><input type="checkbox" id="ai-modify-confirm-check">我已核對修改前後條件與所有假設，確認更新此策略</label>
+          <div class="form-actions">
+            <button type="button" id="ai-modify-confirm-btn" class="primary" disabled>確認套用修改</button>
+            <button type="button" id="ai-modify-cancel-btn" class="secondary">取消本次預覽</button>
+          </div>
+        </div>
+      </section>
+      <section id="schedule-panel" class="panel form-panel hidden" aria-label="V3.15 定期自動選股排程">
+        <div class="section-heading"><h3>V3.15 策略定期自動選股與 NEW MATCH 通知</h3><button type="button" id="schedule-close" class="text-button">關閉</button></div>
+        <p id="schedule-target" class="hint"></p>
+        <form id="schedule-form">
+          <div class="form-grid four">
+            <label>排程模式<select id="schedule-mode"><option value="daily">每日收盤後（daily）</option><option value="interval">固定間隔（interval）</option></select></label>
+            <label>每日執行時間（臺北）<input id="schedule-run-time" value="17:35" pattern="([01][0-9]|2[0-3]):[0-5][0-9]"></label>
+            <label>間隔分鐘（interval 用）<input id="schedule-interval-minutes" type="number" value="60" min="5" max="1440"></label>
+            <label class="check"><input type="checkbox" id="schedule-require-fresh" checked>僅在當日資料就緒後執行（17:30 後）</label>
+          </div>
+          <label class="check"><input type="checkbox" id="schedule-enabled" checked>啟用此策略排程</label>
+          <div class="form-actions">
+            <button type="submit" id="schedule-save-btn" class="primary">儲存排程設定</button>
+            <button type="button" id="schedule-run-btn" class="secondary">立即執行一次排程</button>
+            <button type="button" id="schedule-delete-btn" class="danger-link">刪除排程</button>
+            <button type="button" id="schedule-open-notifications" class="text-button">前往通知中心查看 NEW MATCH →</button>
+          </div>
+        </form>
+        <p id="schedule-status" class="hint" role="status" aria-live="polite"></p>
+        <div id="schedule-runs" class="card-list"></div>
+      </section>
       <div id="saved-list" class="card-list"><p class="empty panel">目前沒有儲存策略。</p></div>
       <div id="saved-run-result" class="panel result-panel hidden"><div class="section-heading"><h3>策略執行結果</h3><span id="saved-run-badge" class="status-badge idle">—</span></div><div id="saved-run-summary"></div><div class="table-wrap"><table id="saved-table" class="data-table"><thead><tr><th>排名</th><th>股票</th><th>價格</th><th>方向</th><th>風險</th><th>符合原因</th></tr></thead><tbody></tbody></table></div></div>
     </section>
+
+    <section class="view standalone-only" data-page="composite">
+      <div class="page-intro"><div><p class="eyebrow">A4 COMPOSITE SCREENING</p><h2>籌碼與基本面複合選股</h2><p>結合技術面 K 線與月營收、三大法人、融資融券、季財報欄位。未對應或缺失科目一律顯示 UNKNOWN／資料不足，絕不補 0。</p></div><span class="read-only">唯讀 MySQL · Bearer Token</span></div>
+      <div class="panel form-panel">
+        <div class="section-heading"><h3>驗證與條件設定</h3><button type="button" id="composite-load-fields" class="text-button">查看籌碼／基本面欄位</button></div>
+        <div class="form-grid three">
+          <label>Market Data Bearer Token（僅存於本分頁記憶體）<input id="composite-token" type="password" autocomplete="off" placeholder="貼上 CAPITAL_MARKET_DATA_API_TOKEN，重整即清除"></label>
+          <label>市場<select id="composite-market"><option value="TWSE">TWSE（上市）</option><option value="TPEx">TPEx（上櫃）</option></select></label>
+          <label>三大法人市場口徑（不可混用）<select id="composite-scope"><option value="published">TWSE：published</option></select></label>
+        </div>
+        <p class="hint">安全保護：Token 不會存入 localStorage、網址或操作紀錄，關閉或重新整理頁面即自動清除。</p>
+        <div class="form-grid two">
+          <label>指定股票代號（逗號分隔）<input id="composite-symbols" value="2330,2886" placeholder="例如 2330,2886"></label>
+          <label>AI 複合規則草稿（選填，先轉草稿再檢視 JSON）<input id="composite-nl-text" placeholder="例如：股價高於MA20，且月營收年增率不低於10"></label>
+        </div>
+        <div class="form-actions"><button type="button" id="composite-draft-btn" class="secondary">AI 產生複合規則草稿</button></div>
+        <p id="composite-draft-status" class="hint" role="status" aria-live="polite"></p>
+        <form id="composite-form">
+          <label>複合 Rule JSON<textarea id="composite-rule-json" class="code" rows="9" spellcheck="false"></textarea></label>
+          <div class="form-actions"><button type="submit" id="composite-run-btn" class="primary">執行複合選股</button></div>
+        </form>
+      </div>
+      <div id="composite-results" class="panel result-panel">
+        <div class="section-heading"><h3>複合選股結果</h3><span id="composite-badge" class="status-badge idle">等待執行</span></div>
+        <div id="composite-summary" class="result-empty">貼上 Bearer Token 後按「執行複合選股」；缺值或金控未對應財報科目會標示 UNKNOWN／資料不足。</div>
+        <div id="composite-items" class="card-list"></div>
+        <details><summary>查看完整複合選股 API 回傳</summary><pre id="composite-raw">—</pre></details>
+      </div>
+      <div class="panel form-panel">
+        <div class="section-heading"><h3>複合策略儲存區（與技術策略分開標示）</h3><button type="button" id="composite-refresh-saved" class="secondary">重新整理複合策略</button></div>
+        <form id="composite-save-form" class="inline-save">
+          <label>複合策略名稱<input id="composite-save-name" required maxlength="100" placeholder="例如：台積電營收成長＋站上月線"></label>
+          <label>說明<input id="composite-save-desc" maxlength="2000" placeholder="說明這組籌碼／基本面條件"></label>
+          <div class="form-actions"><button type="submit" class="primary">儲存目前複合策略</button></div>
+        </form>
+        <div id="composite-saved-list" class="card-list"><p class="empty">貼上 Token 後按「重新整理複合策略」載入。</p></div>
+      </div>
+    </section>
   </main>
 
+  <dialog id="fields-dialog"><div class="dialog-heading"><h3>規則欄位白名單</h3><button data-close-dialog aria-label="關閉">×</button></div><div id="fields-list" class="field-list"></div></dialog>
   <dialog id="confirm-dialog"><div class="dialog-heading"><h3>刪除策略</h3><button data-close-dialog aria-label="關閉">×</button></div><p>確定刪除「<strong id="delete-name"></strong>」？此操作不會刪除行情、提醒或通知。</p><div class="form-actions"><button data-close-dialog class="secondary">取消</button><button id="confirm-delete" class="danger">刪除策略</button></div></dialog>
 </body>
 </html>

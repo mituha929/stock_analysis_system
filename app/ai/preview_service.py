@@ -3,6 +3,11 @@ from app.ai.ollama_client import AIError
 from app.ai.preview_schemas import PreviewSettings
 from app.ai.preview_store import preview_store
 from app.ai.rule_preview import explain_rule, input_issues, rule_issues
+from app.ai.save_strategy import (
+    build_screener_configuration_from_preview,
+    issue_save_token,
+    revoke_save_token_for_preview,
+)
 from app.ai.validation import validated_rule
 from app.services.screener_quality import ScreenerQuality
 
@@ -40,8 +45,17 @@ def publish_preview(data,store):
         warnings=list(WARNINGS),data_policy=policy)
     if data["settings"]["candle_table"]=="odd_lot_candle":
         result["warnings"].append("零股商品範圍的歷史表不保證為純零股成交 K 線；本版沿用現有資料來源。")
-    if data["rule"]: result.update(store.issue(data))
-    else: result.update(preview_id=None,revision=None,expires_at=None)
+    if data["rule"]:
+        issued=store.issue(data)
+        result.update(issued)
+        cfg=build_screener_configuration_from_preview(data)
+        if cfg is not None:
+            result["save_token"]=issue_save_token(
+                cfg, source_kind="preview", original_text=data["original_text"], preview_id=issued["preview_id"]
+            )
+        else:
+            result["save_token"]=None
+    else: result.update(preview_id=None,revision=None,expires_at=None,save_token=None)
     return result
 
 
@@ -55,6 +69,7 @@ def revise_preview(payload,store=None):
     if problems: raise AIError("needs_clarification","；".join(problems),422)
     data=store.read(payload.preview_id,payload.revision,claim=True,for_revision=True)
     store.invalidate(payload.preview_id)
+    revoke_save_token_for_preview(payload.preview_id)
     data["rule"]=rule
     for assumption in data["assumptions"]:
         assumption["interpreted_as"]="使用者已修改條件；請依最新白話預覽重新確認，不沿用原模型門檻。"

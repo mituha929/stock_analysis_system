@@ -20,7 +20,7 @@ def prefilter_reasons(candle, config):
     return reasons
 
 
-def screen(payload, repository, watchlist=None, clock=time.monotonic, *, quality_policy=None):
+def screen(payload, repository, watchlist=None, clock=time.monotonic, *, quality_policy=None, include_all_matched_symbols=False):
     started = clock()
     scope = payload.universe
     symbols = scope.symbols if scope.kind == "symbols" else list(dict.fromkeys(watchlist or [])) if scope.kind == "watchlist" else None
@@ -100,4 +100,9 @@ def screen(payload, repository, watchlist=None, clock=time.monotonic, *, quality
     if quality_policy:
         response["data_quality"]=quality_policy.snapshot()
         response["warnings"][0]="已排除過期或未確認完整期間資料；掃描完成不代表每檔資料都可用，分數不是勝率。"
+    if include_all_matched_symbols:
+        response["all_matched_items"]=[
+            {"symbol":r["symbol"],"name":r.get("name") or "","latest_candle_at":r.get("latest_candle_at"),"reasons":list(r.get("reasons") or [])}
+            for r in ranked
+        ]
     return response

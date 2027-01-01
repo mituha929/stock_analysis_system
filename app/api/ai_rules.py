@@ -10,6 +10,7 @@ from app.ai.validation import validated_rule
 from app.ai.preview_schemas import PreviewRequest, ReviseRequest, ExecuteRequest, InvalidateRequest
 from app.ai.preview_store import preview_store
 from app.ai.preview_service import make_preview, revise_preview, confirmed_data
+from app.ai.save_strategy import issue_save_token, revoke_save_token_for_preview
 from app.ai.single_stock import STOCK_INTENTS, make_entry_preview, analyze_entry
 from app.ai.rule_preview import input_issues
 from app.api.screener import scan_lock
@@ -79,7 +80,9 @@ def validate_rules(payload: ValidateRequest):
 
 @router.post("/preview", tags=["V3.10 AI 條件預覽"],summary="產生白話規則及待確認版本，不執行選股")
 def preview_rules(payload: PreviewRequest, request: Request):
-    if payload.replaces: preview_store.invalidate(payload.replaces)
+    if payload.replaces:
+        preview_store.invalidate(payload.replaces)
+        revoke_save_token_for_preview(payload.replaces)
     entry=make_entry_preview(payload)
     if entry is not None:
         return entry
@@ -90,7 +93,7 @@ def preview_rules(payload: PreviewRequest, request: Request):
             watchlist=resolve_watchlist(request)
         except HTTPException as exc:
             issues.append(str(exc.detail))
-    parsed=None if issues or watchlist==[] else parse_rules(ParseRequest(text=payload.text,history_interval=payload.history_interval))
+    parsed=None if issues or watchlist==[] else parse_rules_routed(ParseRequest(text=payload.text,history_interval=payload.history_interval))
     try:
         return make_preview(payload.text,payload.settings,parsed,issues,watchlist)
     except AIError as exc:
@@ -105,6 +108,7 @@ def revise_rules(payload: ReviseRequest):
 
 @router.post("/preview/invalidate",tags=["V3.10 AI 條件預覽"],summary="修改輸入後使舊預覽失效")
 def invalidate_rules(payload: InvalidateRequest):
+    revoke_save_token_for_preview(payload.preview_id)
     if payload.editable: preview_store.revoke_for_edit(payload.preview_id)
     else: preview_store.invalidate(payload.preview_id)
     return {"invalidated":True}
@@ -129,7 +133,11 @@ def execute_rules(payload: ExecuteRequest):
         )
         with ScreenerRepository() as repository:
             result=screen(config,repository,data["resolved_watchlist"],quality_policy=policy)
-        return {**result,"confirmed_preview":dict(revision=payload.revision,
+        revoke_save_token_for_preview(payload.preview_id)
+        exec_save_token=issue_save_token(
+            config.model_dump(mode="json"), source_kind="execution", original_text=data["original_text"]
+        )
+        return {**result,"save_token":exec_save_token,"confirmed_preview":dict(revision=payload.revision,
             original_text=data["original_text"],configuration=config.model_dump(mode="json"),
             resolved_watchlist=data["resolved_watchlist"],assumptions=data["assumptions"])}
     except AIError as exc:

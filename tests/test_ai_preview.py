@@ -63,6 +63,9 @@ class PreviewTests(unittest.TestCase):
         self.assertFalse(input_issues("股價高於1000",config()))
         self.assertTrue(input_issues("上櫃且股價高於100",config(universe={"markets":[0]})))
         self.assertTrue(input_issues("週線RSI小於70",config()))
+        self.assertTrue(input_issues("月K線RSI小於70",config()))
+        self.assertFalse(input_issues("找股價站上月線而且成交量放大",config()))
+        self.assertFalse(input_issues("股價還在季線之上不過跌破五日線",config()))
 
     def test_contradiction_and_units_are_not_silently_ignored(self):
         for children in ([leaf("rsi14",">",70),leaf("rsi14","<",30)],
@@ -236,7 +239,7 @@ class GuidedApiTests(unittest.TestCase):
         self.enterContext(patch("app.services.screener_quality.ScreenerQuality._halt_evidence",return_value={}))
         for name in ("app.api.ai_rules.ScreenerQuality","app.ai.preview_service.ScreenerQuality"):
             self.enterContext(patch(name,side_effect=lambda i,**kw:ScreenerQuality(i,NOW,**kw)))
-        self.parser=self.enterContext(patch("app.api.ai_rules.parse_rules",return_value=parsed()))
+        self.parser=self.enterContext(patch("app.api.ai_rules.parse_rules_routed",return_value=parsed()))
         self.repo=QualityRepo();self.repository=self.enterContext(patch("app.api.ai_rules.ScreenerRepository"))
         self.repository.return_value.__enter__.return_value=self.repo
 
@@ -295,4 +298,38 @@ class GuidedApiTests(unittest.TestCase):
             self.assertIsNone(p["rule"])
         self.parser.assert_not_called()
         self.repository.assert_not_called()
+
+
+class PreviewRouterWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.store=PreviewStore()
+        for name in ("app.api.ai_rules.preview_store","app.ai.preview_service.preview_store"):
+            self.enterContext(patch(name,self.store))
+        self.enterContext(patch("app.services.screener_quality.ScreenerQuality._halt_evidence",return_value={}))
+        for name in ("app.api.ai_rules.ScreenerQuality","app.ai.preview_service.ScreenerQuality"):
+            self.enterContext(patch(name,side_effect=lambda i,**kw:ScreenerQuality(i,NOW,**kw)))
+
+    def test_preview_uses_a3_router_l0_without_ollama_and_default_4b_for_complex(self):
+        with patch("app.ai.ollama_client.OllamaClient.chat", side_effect=AssertionError("L0 should not call Ollama")):
+            code, p = asyncio.run(request("POST", "/api/v1/ai/rules/preview", {"text": "股價高於MA20"}))
+        self.assertEqual(code, 200, p)
+        self.assertEqual(p["status"], "draft")
+        self.assertEqual(p["model"], "router-l0-deterministic")
+        self.assertEqual(p["rule"], {"field": "price", "operator": ">", "value": {"field": "ma20"}})
+
+        used_models = []
+        def fake_chat(self_client, messages, schema, **kwargs):
+            used_models.append(self_client.config.model)
+            return json.dumps({
+                "rule": {"logic": "AND", "rules": [leaf("price", ">", {"field": "ma20"}), leaf("rsi14", "<", 70)]},
+                "assumptions": [],
+                "unresolved_conditions": [],
+            }, ensure_ascii=False)
+
+        with patch.dict("os.environ", {}, clear=False), \
+                patch("app.ai.ollama_client.OllamaClient.chat", autospec=True, side_effect=fake_chat):
+            code, p2 = asyncio.run(request("POST", "/api/v1/ai/rules/preview", {"text": "股價高於MA20，而且RSI小於70"}))
+        self.assertEqual(code, 200, p2)
+        self.assertEqual(p2["status"], "draft")
+        self.assertEqual(used_models, ["qwen3:4b-instruct"])
 

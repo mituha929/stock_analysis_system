@@ -215,6 +215,7 @@ class V3CompositeStrategyStore:
         return {
             "id": row[0],
             "schema_version": row[1],
+            "strategy_type": "composite",
             "name": row[2],
             "description": row[3],
             "configuration": configuration,

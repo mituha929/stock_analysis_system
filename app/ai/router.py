@@ -47,6 +47,12 @@ _FALLBACK_CODES = frozenset({
 
 _L0_FIELD_ALIASES = {
     "股價": "price", "收盤價": "price", "價格": "price", "price": "price",
+    "五日線": "ma5", "5日線": "ma5", "五日均線": "ma5", "5日均線": "ma5",
+    "十日線": "ma10", "10日線": "ma10", "十日均線": "ma10", "10日均線": "ma10",
+    "月線": "ma20", "20日線": "ma20", "二十日線": "ma20", "20日均線": "ma20", "二十日均線": "ma20",
+    "季線": "ma60", "60日線": "ma60", "六十日線": "ma60", "60日均線": "ma60", "六十日均線": "ma60",
+    "半年線": "ma120", "120日線": "ma120", "120日均線": "ma120",
+    "年線": "ma240", "240日線": "ma240", "240日均線": "ma240",
     "ma5": "ma5", "ma10": "ma10", "ma20": "ma20", "ma60": "ma60", "ma120": "ma120", "ma240": "ma240",
     "ema12": "ema12", "ema26": "ema26",
     "布林上軌": "bollinger_upper", "布林中軌": "bollinger_middle", "布林下軌": "bollinger_lower",
@@ -61,14 +67,24 @@ _L0_FIELD_ALIASES = {
     "volume_ratio_5d": "volume_ratio_5d", "volume_ratio_20d": "volume_ratio_20d",
     "漲跌幅": "change_percent", "change_percent": "change_percent",
 }
+_L0_TW_MA_ASSUMPTIONS = {
+    "五日線": ("五日線", "採用 5 日均線（ma5）"),
+    "5日線": ("5日線", "採用 5 日均線（ma5）"),
+    "十日線": ("十日線", "採用 10 日均線（ma10）"),
+    "10日線": ("10日線", "採用 10 日均線（ma10）"),
+    "月線": ("月線", "採用 20 日均線（ma20）"),
+    "季線": ("季線", "採用 60 日均線（ma60）"),
+    "半年線": ("半年線", "採用 120 日均線（ma120）"),
+    "年線": ("年線", "採用 240 日均線（ma240）"),
+}
 _L0_FIELD_PATTERN = "|".join(sorted((re.escape(k) for k in _L0_FIELD_ALIASES), key=len, reverse=True))
 _L0_OP_MAP = (
-    ("大於等於", ">="), ("不低於", ">="), ("至少", ">="), (">=", ">="),
-    ("小於等於", "<="), ("不高於", "<="), ("不超過", "<="), ("最多", "<="), ("<=", "<="),
+    ("大於等於", ">="), ("不要低於", ">="), ("不低於", ">="), ("至少", ">="), (">=", ">="),
+    ("小於等於", "<="), ("不要高於", "<="), ("不要超過", "<="), ("不高於", "<="), ("不超過", "<="), ("最多", "<="), ("<=", "<="),
     ("向上穿越", "cross_above"), ("剛向上穿越", "cross_above"), ("黃金交叉", "cross_above"),
     ("向下穿越", "cross_below"), ("剛向下穿越", "cross_below"),
-    ("高於", ">"), ("大於", ">"), ("超過", ">"), ("站上", ">"), (">", ">"),
-    ("低於", "<"), ("小於", "<"), ("<", "<"),
+    ("高於", ">"), ("大於", ">"), ("超過", ">"), ("站上", ">"), ("突破", ">"), (">", ">"),
+    ("低於", "<"), ("小於", "<"), ("跌破", "<"), ("<", "<"),
     ("等於", "=="), ("==", "=="), ("不等於", "!="), ("!=", "!="),
 )
 _L0_OP_PATTERN = "|".join(re.escape(k) for k, _ in _L0_OP_MAP)
@@ -87,6 +103,7 @@ _L0_FIELD_VS_FIELD = re.compile(rf"^({_L0_FIELD_PATTERN})({_L0_OP_PATTERN})({_L0
 _L0_FIELD_VS_NUM = re.compile(rf"^({_L0_FIELD_PATTERN})({_L0_OP_PATTERN})(-?\d+(?:\.\d+)?)(?:倍|%|元|分)?$", re.I)
 _L0_BETWEEN = re.compile(rf"^({_L0_FIELD_PATTERN})介於(-?\d+(?:\.\d+)?)(?:到|至|~|-)(-?\d+(?:\.\d+)?)(?:之間)?$", re.I)
 _L0_VOL_RATIO = re.compile(r"^(?:成交量|量)比(5|20)日均量(高|大於|超過|不低於|至少)(-?\d+(?:\.\d+)?)倍$", re.I)
+_L0_VOL_RATIO_PREFIX = re.compile(r"^(?:成交量|量)(超過|高於|大於|不低於|至少(?:是)?|大於等於)(5|20)日均量(?:的)?(-?\d+(?:\.\d+)?)倍$", re.I)
 
 
 def try_parse_l0(text: str, *, market_data: bool = False) -> tuple[dict, list[Assumption], str] | None:
@@ -118,13 +135,20 @@ def try_parse_l0(text: str, *, market_data: bool = False) -> tuple[dict, list[As
         reason = "l0_boolean_signal"
     else:
         m_vol = _L0_VOL_RATIO.fullmatch(low)
-        m_fvf = None if m_vol else _L0_FIELD_VS_FIELD.fullmatch(low)
-        m_num = None if (m_vol or m_fvf) else _L0_FIELD_VS_NUM.fullmatch(low)
-        m_btw = None if (m_vol or m_fvf or m_num) else _L0_BETWEEN.fullmatch(low)
+        m_vol_pre = None if m_vol else _L0_VOL_RATIO_PREFIX.fullmatch(low)
+        m_fvf = None if (m_vol or m_vol_pre) else _L0_FIELD_VS_FIELD.fullmatch(low)
+        m_num = None if (m_vol or m_vol_pre or m_fvf) else _L0_FIELD_VS_NUM.fullmatch(low)
+        m_btw = None if (m_vol or m_vol_pre or m_fvf or m_num) else _L0_BETWEEN.fullmatch(low)
 
         if m_vol:
             days, op_word, raw_num = m_vol.groups()
             op = ">=" if op_word in ("不低於", "至少") else ">"
+            num = int(raw_num) if "." not in raw_num else float(raw_num)
+            rule = {"field": f"volume_ratio_{days}d", "operator": op, "value": num}
+            reason = "l0_volume_ratio"
+        elif m_vol_pre:
+            op_word, days, raw_num = m_vol_pre.groups()
+            op = ">=" if op_word.startswith(("不低於", "至少", "大於等於")) else ">"
             num = int(raw_num) if "." not in raw_num else float(raw_num)
             rule = {"field": f"volume_ratio_{days}d", "operator": op, "value": num}
             reason = "l0_volume_ratio"
@@ -136,6 +160,9 @@ def try_parse_l0(text: str, *, market_data: bool = False) -> tuple[dict, list[As
             for tok in (lhs_raw, rhs_raw):
                 if tok.casefold() == "rsi":
                     assumptions.append(Assumption(source_text="RSI", interpreted_as="未指定 RSI 週期，採用 rsi14"))
+                elif tok in _L0_TW_MA_ASSUMPTIONS:
+                    src, interp = _L0_TW_MA_ASSUMPTIONS[tok]
+                    assumptions.append(Assumption(source_text=src, interpreted_as=interp))
         elif m_num:
             lhs_raw, op_raw, raw_num = m_num.groups()
             lhs = _L0_FIELD_ALIASES[lhs_raw.casefold()]
@@ -146,6 +173,9 @@ def try_parse_l0(text: str, *, market_data: bool = False) -> tuple[dict, list[As
                 assumptions.append(Assumption(source_text="RSI", interpreted_as="未指定 RSI 週期，採用 rsi14"))
             elif lhs_raw.casefold() == "atr":
                 assumptions.append(Assumption(source_text="ATR", interpreted_as="未指定 ATR 週期，採用 atr14"))
+            elif lhs_raw in _L0_TW_MA_ASSUMPTIONS:
+                src, interp = _L0_TW_MA_ASSUMPTIONS[lhs_raw]
+                assumptions.append(Assumption(source_text=src, interpreted_as=interp))
         elif m_btw:
             lhs_raw, lo_raw, hi_raw = m_btw.groups()
             lhs = _L0_FIELD_ALIASES[lhs_raw.casefold()]
