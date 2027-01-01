@@ -14,7 +14,9 @@
       if (!response.ok) {
         const detail = result.detail;
         const error = new Error(Array.isArray(detail) ? detail.map(x => x.msg).join("；") : detail?.message || String(detail || `HTTP ${response.status}`));
-        error.code = detail?.code; throw error;
+        error.code = detail?.code;
+        error.canRetryWithQwen = detail?.can_retry_with_qwen === true;
+        throw error;
       }
       return result;
     } catch (error) {
@@ -84,7 +86,7 @@
     if (!$('ai-form')) return;
     const standaloneSave = !document.body || document.body.dataset?.v3Mode === "standalone";
     const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;};
-    let editedRule=null,lastText="",activeSaveToken=null,saveBusy=false;
+    let editedRule=null,lastText="",activeSaveToken=null,saveBusy=false,qwenRetryBody=null;
     const message=(text,error=false)=>{$('ai-status').textContent=text;$('ai-status').classList.toggle("error",error);};
     const checks=()=>{$('ai-confirm-scope').checked=false;$('ai-confirm-assumptions').checked=false;};
     function clearSaveToken(reason="") {
@@ -115,9 +117,9 @@
     const flow=new PreviewFlow(rpc,event=>{
       if (["dirty","editing","preview"].includes(event)) checks();
       if (["dirty","editing"].includes(event)) { $('ai-result').classList.add('hidden'); clearSaveToken(); }
-      if (event==="dirty") {$('ai-preview').classList.add('hidden');message("輸入／設定已變更，原確認失效，請重新解析。");}
+      if (event==="dirty") {qwenRetryBody=null;$('ai-preview').classList.add('hidden');message("輸入／設定已變更，原確認失效，請重新解析。");}
       if (event==="editing") {message("門檻已修改，原確認失效；請按『套用修改』重新預覽。");$('ai-revise').classList.remove('hidden');}
-      if (event==="preview") renderPreview(flow.preview);
+      if (event==="preview") {qwenRetryBody=null;renderPreview(flow.preview);}
       updateButtons();
       updateSaveButton();
     });
@@ -125,6 +127,9 @@
       const p=flow.preview;
       const expired=!p?.expires_at || Date.parse(p.expires_at)<=Date.now();
       $('ai-parse').disabled=flow.busy||flow.running;
+      const backup=$('ai-retry-qwen');
+      backup.classList.toggle('hidden',!qwenRetryBody);
+      backup.disabled=!qwenRetryBody||flow.busy||flow.running;
       $('ai-revise').disabled=flow.busy||flow.running||!flow.editBase;
       $('ai-execute').disabled=flow.busy||flow.running||!p?.preview_id||expired||!$('ai-confirm-scope').checked||!$('ai-confirm-assumptions').checked;
       $('ai-execute').textContent=isStockIntent(p)?`確認${actionNames[p.intent]}條件並分析 ${stockAnalysis(p).symbol}`:'確認條件並開始選股';
@@ -160,6 +165,8 @@
     }
     function renderPreview(p) {
       $('ai-preview').classList.remove('hidden');$('ai-original').textContent=`本次需求：${p.original_text}`;
+      const providerLabel=p.model?.startsWith('gemini-')?'Gemini':p.model==='qwen3:4b-instruct'?'本機 Qwen':p.model==='router-l0-deterministic'?'程式直接解析':'';
+      $('ai-preview-model').textContent=providerLabel?`條件解析來源：${providerLabel}`:'';
       const names={0:'上市',1:'上櫃',4:'興櫃',5:'上市零股',6:'上櫃零股'};
       const s=p.settings;
       const sortNames={matched_count:'符合條件數',direction_score:'技術方向分數',risk_score:'風險分數',symbol:'代號'};
@@ -193,6 +200,19 @@
       }
       message(p.status==='draft'?'請核對白話條件與全部假設，再勾選確認。':'有未解決條件，目前不能開始選股。',p.status!=='draft');
     }
+    async function parsePreview(body, provider='gemini') {
+      const generation=flow.generation;
+      message(provider==='qwen'?'正在檢查主機可用記憶體，符合門檻才會啟動本機 Qwen。':'正在解析並驗證選股條件…');
+      try {
+        await flow.parse({...body,provider});
+      } catch (error) {
+        if (flow.generation!==generation) return;
+        if (provider==='gemini' && error.canRetryWithQwen) qwenRetryBody=body;
+        message(error.message,true);
+      } finally {
+        updateButtons();
+      }
+    }
     function renderFallbackControl(fallbackDate) {
       const box=$('ai-result-fallback');
       if (!box) return;
@@ -204,10 +224,9 @@
         try {
           $('ai-use-prev-day').checked=true;
           flow.dirty();
-          message(`已切換改用前一交易日（${fallbackDate}），正在重新預覽（不會自動執行）…`);
           const text=$('ai-text').value.trim();
           const config=settings();
-          await flow.parse({text,history_interval:config.history_interval,settings:config});
+          await parsePreview({text,history_interval:config.history_interval,settings:config});
         } catch(e) { message(e.message,true); }
       });
       box.append(btn);
@@ -277,7 +296,8 @@
       flow.dirty();
     });
     document.querySelectorAll('[data-ai-example]').forEach(b=>b.addEventListener('click',()=>replaceText(b.dataset.aiExample)));
-    $('ai-form').addEventListener('submit',async event=>{event.preventDefault();try{if(!$('ai-form').reportValidity())return;const text=$('ai-text').value.trim();if(!text)throw new Error('請輸入完整條件。');if(lastText&&lastText!==text){$('ai-history-panel').classList.remove('hidden');$('ai-history').append(el('li',lastText));}lastText=text;flow.dirty();message('解析與驗證中；不會自動執行選股…');const config=settings();await flow.parse({text,history_interval:config.history_interval,settings:config});}catch(e){message(e.message,true);}});
+    $('ai-form').addEventListener('submit',async event=>{event.preventDefault();try{if(flow.busy||flow.running||!$('ai-form').reportValidity())return;const text=$('ai-text').value.trim();if(!text)throw new Error('請輸入完整條件。');if(lastText&&lastText!==text){$('ai-history-panel').classList.remove('hidden');$('ai-history').append(el('li',lastText));}lastText=text;flow.dirty();const config=settings();await parsePreview({text,history_interval:config.history_interval,settings:config});}catch(e){message(e.message,true);}});
+    $('ai-retry-qwen').addEventListener('click',async()=>{if(!qwenRetryBody||flow.busy||flow.running)return;await parsePreview(qwenRetryBody,'qwen');});
     $('ai-revise').addEventListener('click',async()=>{try{message('驗證修改後的條件中…');await flow.revise(editedRule);}catch(e){message(e.message,true);}});
     ['ai-confirm-scope','ai-confirm-assumptions'].forEach(id=>$(id).addEventListener('change',updateButtons));
     if ($('ai-save-name')) $('ai-save-name').addEventListener('input',updateSaveButton);
@@ -310,6 +330,7 @@
       }
     });
     $('ai-execute').addEventListener('click',async()=>{try{updateButtons();if($('ai-execute').disabled)return;message(isStockIntent(flow.preview)?'正在讀取單股完整 K 線並整理觀察證據；模型會於使用後卸載，首次載入可能較久。':'正在唯讀掃描 MySQL，請勿重複送出；沒有虛構百分比進度。');const answer=await flow.execute({text:$('ai-text').value.trim(),settings:settings(),confirmed:true,assumptions_confirmed:true});checks();if(answer.outdated){message('原確認版本已執行完成，但輸入已變更；未把舊結果套用至目前條件。');return;}renderResult(answer.result);if(!isStockIntent(answer.result)&&answer.result.save_token){setSaveToken(answer.result.save_token,'技術策略 · 執行後儲存',`AI－${String($('ai-text').value||'策略').trim().slice(0,24)}`);}else{clearSaveToken();}message(isStockIntent(answer.result)?'單股觀察已完成，請查看資料狀態與條件；如需再次分析，請重新預覽及確認。':answer.result.complete?'掃描完成；如需再次執行，請重新預覽及確認。':'掃描部分完成，請查看尚未處理名單；不會自動重試。');}catch(e){message(e.message,true);}finally{updateButtons();updateSaveButton();}});
+    updateButtons();
     setInterval(updateButtons,1000);
   });
 })();

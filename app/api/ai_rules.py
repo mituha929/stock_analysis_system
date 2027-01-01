@@ -3,6 +3,7 @@ from threading import Lock
 from fastapi import APIRouter, HTTPException, Request
 
 from app.ai.ollama_client import AIError, OllamaClient, OllamaConfig
+from app.ai.preview_provider import parse_preview_rule
 from app.ai.rule_parser import parse_rule
 from app.ai.router import RoutingConfig, default_limiter, default_routing_log, parse_rule_routed
 from app.ai.schemas import ParseRequest, ParseResponse, ValidateRequest, ValidateResponse
@@ -93,11 +94,29 @@ def preview_rules(payload: PreviewRequest, request: Request):
             watchlist=resolve_watchlist(request)
         except HTTPException as exc:
             issues.append(str(exc.detail))
-    parsed=None if issues or watchlist==[] else parse_rules_routed(ParseRequest(text=payload.text,history_interval=payload.history_interval))
+    owns_parse = False
     try:
+        parsed = None
+        if not issues and watchlist != []:
+            if payload.provider == "qwen":
+                if not parse_lock.acquire(blocking=False):
+                    raise AIError("ai_busy", "本機模型正在處理其他工作，請稍後再試。", 409)
+                owns_parse = True
+            parsed = parse_preview_rule(
+                ParseRequest(text=payload.text, history_interval=payload.history_interval), payload.provider,
+            )
         return make_preview(payload.text,payload.settings,parsed,issues,watchlist)
     except AIError as exc:
-        raise HTTPException(exc.status,exc.detail()) from exc
+        detail = exc.detail()
+        if payload.provider == "gemini" and (
+            exc.code.startswith("gemini_")
+            or exc.code in {"invalid_json", "invalid_rule", "invalid_assumption", "unsupported_field"}
+        ):
+            detail["can_retry_with_qwen"] = True
+        raise HTTPException(exc.status, detail) from exc
+    finally:
+        if owns_parse:
+            parse_lock.release()
 
 
 @router.post("/preview/revise",tags=["V3.10 AI 條件預覽"],summary="修改已有草稿，產生新預覽並使舊版本失效")

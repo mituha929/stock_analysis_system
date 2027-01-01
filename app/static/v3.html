@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/v3-components.css?v=20260915">
   <script src="/static/v3.js?v=20261231-v316-fix2" defer></script>
   <link rel="stylesheet" href="/static/v3-ai.css?v=20261231-v316-fix2">
-  <script src="/static/v3-ai.js?v=20261231-v316-fix2" defer></script>
+  <script src="/static/v3-ai.js?v=gemini-preview-1" defer></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -143,7 +143,7 @@
     </section>
 
     <section class="view" data-page="ai">
-      <div class="page-intro"><div><p class="eyebrow">V3.10 / V3.11 / V3.14</p><h2>先看懂條件，再確認選股或儲存策略</h2><p>這是引導式操作，不是完整多輪聊天。請寫出完整技術條件；不保證獲利，不自動下單。確認後的選股規則可儲存為策略重複使用。</p></div><span class="read-only">唯讀 MySQL · 本機 Ollama</span></div>
+      <div class="page-intro"><div><p class="eyebrow">V3.10 / V3.11 / V3.14</p><h2>先看懂條件，再確認選股或儲存策略</h2><p>請輸入完整技術條件。需要模型解析時，選股語句會送往 Gemini，請避免輸入帳戶或持股資訊。確認後才會執行選股。</p></div><span class="read-only">唯讀 MySQL</span></div>
       <form id="ai-form" class="panel form-panel">
         <label>這次想找什麼股票？<textarea id="ai-text" rows="3" maxlength="2000" required placeholder="例如：2454 是否可以買進／賣出／加碼／減碼（每次選一種）。會先預覽對應的觀察策略，等你確認後才讀取資料與解讀；也可輸入完整技術選股條件。"></textarea></label>
         <details><summary>不熟悉指標？先看三種研究方向</summary><p>近期偏強：觀察價格是否高於均線。回檔觀察：價格可能仍在長期均線上方，但低於短期均線；不表示一定會反彈。公司是否獲利：需要財報，目前不支援。</p><div class="button-row"><button type="button" class="secondary" data-ai-example="股價高於MA20，且RSI不超過70">試填均線觀察範例</button><button type="button" class="secondary" data-ai-example="股價高於MA60，且股價低於MA5">試填回檔觀察範例</button></div><p>範例是可修改的研究條件，不是買賣建議或獲利承諾。</p></details>
@@ -160,9 +160,10 @@
         <button type="submit" id="ai-parse" class="primary">解析條件並預覽</button>
       </form>
       <p id="ai-status" class="panel" role="status" aria-live="polite">尚未解析；不會自動選股。</p>
+      <button type="button" id="ai-retry-qwen" class="secondary hidden" disabled>用本機 Qwen 重試</button>
       <details id="ai-history-panel" class="panel hidden"><summary>這一頁的文字修改紀錄（未送出執行）</summary><ul id="ai-history"></ul></details>
       <section id="ai-preview" class="panel form-panel hidden" aria-label="AI 條件預覽">
-        <h3>請逐條確認需求與觀察條件</h3><p id="ai-original"></p><p id="ai-scope"></p><p id="ai-policy"></p>
+        <h3>請逐條確認需求與觀察條件</h3><p id="ai-original"></p><p id="ai-preview-model" class="hint"></p><p id="ai-scope"></p><p id="ai-policy"></p>
         <div id="ai-unresolved" role="alert"></div><div id="ai-explanation"></div>
         <h4>採用的解讀與假設</h4><ul id="ai-assumptions"></ul><div id="ai-warnings"></div>
         <div id="ai-editor"></div><button type="button" id="ai-revise" class="secondary hidden">套用修改，重新產生預覽</button>

@@ -239,7 +239,7 @@ class GuidedApiTests(unittest.TestCase):
         self.enterContext(patch("app.services.screener_quality.ScreenerQuality._halt_evidence",return_value={}))
         for name in ("app.api.ai_rules.ScreenerQuality","app.ai.preview_service.ScreenerQuality"):
             self.enterContext(patch(name,side_effect=lambda i,**kw:ScreenerQuality(i,NOW,**kw)))
-        self.parser=self.enterContext(patch("app.api.ai_rules.parse_rules_routed",return_value=parsed()))
+        self.parser=self.enterContext(patch("app.api.ai_rules.parse_preview_rule",return_value=parsed()))
         self.repo=QualityRepo();self.repository=self.enterContext(patch("app.api.ai_rules.ScreenerRepository"))
         self.repository.return_value.__enter__.return_value=self.repo
 
@@ -309,8 +309,9 @@ class PreviewRouterWiringTests(unittest.TestCase):
         for name in ("app.api.ai_rules.ScreenerQuality","app.ai.preview_service.ScreenerQuality"):
             self.enterContext(patch(name,side_effect=lambda i,**kw:ScreenerQuality(i,NOW,**kw)))
 
-    def test_preview_uses_a3_router_l0_without_ollama_and_default_4b_for_complex(self):
-        with patch("app.ai.ollama_client.OllamaClient.chat", side_effect=AssertionError("L0 should not call Ollama")):
+    def test_preview_uses_a3_router_l0_without_models_and_gemini_for_complex(self):
+        with patch("app.ai.preview_provider.GeminiClient", side_effect=AssertionError("L0 should not call Gemini")), \
+                patch("app.ai.ollama_client.OllamaClient.chat", side_effect=AssertionError("L0 should not call Ollama")):
             code, p = asyncio.run(request("POST", "/api/v1/ai/rules/preview", {"text": "股價高於MA20"}))
         self.assertEqual(code, 200, p)
         self.assertEqual(p["status"], "draft")
@@ -326,10 +327,77 @@ class PreviewRouterWiringTests(unittest.TestCase):
                 "unresolved_conditions": [],
             }, ensure_ascii=False)
 
-        with patch.dict("os.environ", {}, clear=False), \
-                patch("app.ai.ollama_client.OllamaClient.chat", autospec=True, side_effect=fake_chat):
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "fixture-key", "GEMINI_MODEL": "gemini-3.5-flash-lite"}), \
+                patch("app.ai.gemini_client.GeminiClient.chat", autospec=True, side_effect=fake_chat), \
+                patch("app.ai.ollama_client.OllamaClient.chat", side_effect=AssertionError("Gemini is primary")):
             code, p2 = asyncio.run(request("POST", "/api/v1/ai/rules/preview", {"text": "股價高於MA20，而且RSI小於70"}))
         self.assertEqual(code, 200, p2)
         self.assertEqual(p2["status"], "draft")
-        self.assertEqual(used_models, ["qwen3:4b-instruct"])
+        self.assertEqual(used_models, ["gemini-3.5-flash-lite"])
+
+    def test_cloud_error_requires_explicit_retry_and_both_memory_limits(self):
+        from app.ai.ollama_client import AIError
+
+        body = {"text": "股價高於MA20，而且RSI小於70"}
+        path = "/api/v1/ai/rules/preview"
+        local_json = json.dumps({
+            "rule": {"logic": "AND", "rules": [leaf("price", ">", {"field": "ma20"}), leaf("rsi14", "<", 70)]},
+            "assumptions": [], "unresolved_conditions": [],
+        })
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "fixture-key", "OLLAMA_RULE_KEEP_ALIVE": "5m",
+                                      "OLLAMA_BASE_URL": "http://127.0.0.1:11434", "OLLAMA_ENABLED": "true",
+                                      "V3_QWEN_MIN_AVAILABLE_MIB": "6144"}), \
+                patch("app.ai.gemini_client.GeminiClient.chat",
+                      side_effect=AIError("gemini_rate_limited", "limited", 429)) as gemini, \
+                patch("app.ai.preview_provider.available_memory_mib") as memory, \
+                patch("app.ai.ollama_client.OllamaClient.chat", autospec=True, return_value=local_json) as qwen:
+            code, error = asyncio.run(request("POST", path, body))
+            self.assertEqual(code, 429)
+            self.assertTrue(error["detail"]["can_retry_with_qwen"])
+            memory.assert_not_called()
+            qwen.assert_not_called()
+
+            for memory.return_value in ((6143, 8000), (8000, 6143)):
+                code, error = asyncio.run(request("POST", path, {**body, "provider": "qwen"}))
+                self.assertEqual(code, 503)
+                self.assertEqual(error["detail"]["code"], "qwen_memory_low")
+                self.assertNotIn("can_retry_with_qwen", error["detail"])
+            qwen.assert_not_called()
+
+            memory.return_value = (6144, 6144)
+            code, preview = asyncio.run(request("POST", path, {**body, "provider": "qwen"}))
+            self.assertEqual(code, 200, preview)
+            self.assertTrue(preview["requires_confirmation"])
+            self.assertEqual(preview["model"], "qwen3:4b-instruct")
+            self.assertEqual(qwen.call_args.args[0].config.keep_alive, "0")
+            gemini.assert_called_once()
+            qwen.assert_called_once()
+
+    def test_gemini_response_still_requires_valid_rules_and_assumptions(self):
+        body = {"text": "股價高於MA20，而且RSI小於70"}
+        path = "/api/v1/ai/rules/preview"
+        invalid_field = {"rule": leaf("missing_field", ">", 1), "assumptions": [], "unresolved_conditions": []}
+        fabricated_assumption = {
+            "rule": leaf("rsi14", "<", 70),
+            "assumptions": [{"source_text": "價格低於月線", "interpreted_as": "未提供的文字"}],
+            "unresolved_conditions": [],
+        }
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "fixture-key"}), \
+                patch("app.ai.gemini_client.GeminiClient.chat") as gemini:
+            for answer, error_code in ((invalid_field, "unsupported_field"), (fabricated_assumption, "invalid_assumption")):
+                gemini.return_value = json.dumps(answer)
+                code, error = asyncio.run(request("POST", path, body))
+                self.assertEqual(code, 422)
+                self.assertEqual(error["detail"]["code"], error_code)
+                self.assertNotIn("preview_id", error)
+
+    def test_unreadable_memory_stops_local_model_call(self):
+        body = {"text": "股價高於MA20，而且RSI小於70", "provider": "qwen"}
+        with patch.dict("os.environ", {"OLLAMA_BASE_URL": "http://127.0.0.1:11434"}), \
+                patch("app.ai.preview_provider.available_memory_mib", side_effect=OSError), \
+                patch("app.ai.ollama_client.OllamaClient.chat") as qwen:
+            code, error = asyncio.run(request("POST", "/api/v1/ai/rules/preview", body))
+        self.assertEqual(code, 503)
+        self.assertEqual(error["detail"]["code"], "qwen_memory_unverified")
+        qwen.assert_not_called()
 
