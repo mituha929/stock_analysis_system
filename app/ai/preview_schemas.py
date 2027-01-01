@@ -35,6 +35,7 @@ class PreviewRequest(ParseRequest):
     history_interval: Literal["day", "week", "month"] = "day"
     settings: PreviewSettings = Field(default_factory=PreviewSettings)
     replaces: str | None = Field(default=None,max_length=128)
+    provider: Literal["gemini", "qwen"] = "gemini"
 
     @model_validator(mode="after")
     def consistent_interval(self):

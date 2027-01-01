@@ -15,7 +15,10 @@ def main():
         folder=stack.enter_context(TemporaryDirectory(prefix="v3-guided-offline-"))
         stack.enter_context(patch.dict(os.environ,{"CAPITAL_ALERT_DB":str(Path(folder)/"alerts.sqlite3"),
             "CAPITAL_BACKFILL_CONTROL_DB":str(Path(folder)/"control.sqlite3"),
-            "CAPITAL_DAILY_BACKFILL_ENABLED":"false","MYSQL_PASSWORD":"offline-test-only"}))
+            "CAPITAL_DAILY_BACKFILL_ENABLED":"false","MYSQL_PASSWORD":"offline-test-only",
+            "CAPITAL_CF_ACCESS_HOSTS":"","CAPITAL_CF_ACCESS_TEAM_DOMAIN":"",
+            "CAPITAL_CF_ACCESS_AUD":"","CAPITAL_CF_ACCESS_ALLOWED_EMAILS":""}))
+        stack.enter_context(patch("dotenv.load_dotenv",return_value=False))
         for target in ("app.services.mysql_instrument_repository.MySQLInstrumentRepository._connector",
                        "app.services.mysql_instrument_repository.MySQLInstrumentRepository._connect_database",
                        "app.services.capital_dll_quote_service.CapitalQuoteService._load_wrapper",

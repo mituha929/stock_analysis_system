@@ -16,6 +16,22 @@
 
 「找會賺錢、一定上漲」先要求釐清；新聞、財報、持股減碼等目前不支援。範例按鈕只填入文字，不會直接執行。沒有結果也不自動放寬條件。
 
+## Gemini 與本機備援
+
+在執行 V3 的 Windows 主機上，將 Gemini 金鑰放入伺服器使用的環境或本機 `.env`。
+
+```dotenv
+GEMINI_API_KEY=your_server_side_key
+GEMINI_MODEL=gemini-3.5-flash-lite
+V3_QWEN_MIN_AVAILABLE_MIB=6144
+```
+
+- 程式可直接辨識的單條件與明確待釐清需求由本機處理。需使用模型的技術選股文字會連同欄位定義送往 Gemini。請勿在選股文字中輸入個人資料、帳戶資訊或持股明細。
+- Gemini 無法產出有效草稿時，網頁可顯示「用本機 Qwen 重試」。手動按下後，系統才會使用 `OLLAMA_BASE_URL` 的本機 Ollama。需啟用 Ollama，並安裝 `qwen3:4b-instruct`。
+- Qwen 推論前會檢查 Windows 可用實體記憶體與可用認可容量。兩項均達門檻才會呼叫 Ollama。預設 6144 MiB，最低可設 4096 MiB。推論請求使用 `keep_alive=0`，由 Ollama 在該次生成完成後卸載模型。
+- Gemini 的雲端輸出規格支援兩層 AND／OR 群組。兩種模型的結果都使用 V3 原有的規則驗證、白話預覽和人工確認。
+- `POST /api/v1/ai/rules/preview` 可傳 `provider: "qwen"` 手動選擇本機備援，省略時走 Gemini 主路徑。雲端失敗回傳 `can_retry_with_qwen` 時，網頁才顯示重試按鈕。
+
 目前是完整需求的一次解析流程；不支援「再加上剛才的條件」等多輪策略修改。頁內文字修改紀錄不保存到資料庫或 localStorage。
 
 ## 預設值與執行保護

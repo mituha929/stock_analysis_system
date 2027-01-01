@@ -22,7 +22,7 @@ from app.services.taiwan_trading_calendar import latest_trading_day_on_or_before
 from app.schemas.models import Candle
 
 
-def fake_parse(payload):
+def fake_parse(payload, provider=None):
     rules=[dict(field="price",operator=">",value={"field":"ma20"}),dict(field="rsi14",operator="<=",value=70)]
     assumptions=[]
     if "比較強" in payload.text:
@@ -77,6 +77,7 @@ def main():
     @app.post("/__test__/shutdown")
     def stop(): server.should_exit=True;return {"stopped_fixture":True}
     with patch("app.api.ai_rules.parse_rules",side_effect=fake_parse), \
+         patch("app.api.ai_rules.parse_preview_rule",side_effect=fake_parse), \
          patch("app.api.ai_rules.ScreenerRepository",FixtureRepository), \
          patch("app.services.mysql_instrument_repository.MySQLInstrumentRepository._connect_database",side_effect=AssertionError("Fixture blocked real DB")), \
          patch("app.services.capital_dll_quote_service.CapitalQuoteService._load_wrapper",side_effect=AssertionError("Fixture blocked DLL")):

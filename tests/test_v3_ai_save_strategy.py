@@ -91,7 +91,7 @@ class V3AISaveStrategyTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("app.services.screener_quality.ScreenerQuality._halt_evidence", return_value={}))
         for name in ("app.api.ai_rules.ScreenerQuality", "app.ai.preview_service.ScreenerQuality"):
             self.enterContext(patch(name, side_effect=lambda i, **kw: ScreenerQuality(i, NOW, **kw)))
-        self.parse_mock = self.enterContext(patch("app.api.ai_rules.parse_rules_routed", return_value=_fake_parsed()))
+        self.parse_mock = self.enterContext(patch("app.api.ai_rules.parse_preview_rule", return_value=_fake_parsed()))
 
     async def test_save_from_preview_restart_8001_and_rerun_with_zero_ollama_calls(self):
         settings = {

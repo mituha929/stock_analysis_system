@@ -74,9 +74,13 @@ class DllRuntimeTests(unittest.TestCase):
         def load(path):
             self.assertTrue(s._owns_process_lock)
             self.assertTrue(s._dll_search_active)
-            add.assert_called_once_with(str(s.wrapper_path.parent/'libs'))
+            add.assert_called_once()
+            libs = s.wrapper_path.parent / 'libs'
+            registered = Path(add.call_args.args[0])
+            self.assertTrue(registered.is_absolute())
+            self.assertTrue(registered.samefile(libs))
             self.assertTrue(path.is_absolute())
-            self.assertEqual(Path(os.environ['PATH'].split(os.pathsep)[0]),s.wrapper_path.parent/'libs')
+            self.assertTrue(Path(os.environ['PATH'].split(os.pathsep)[0]).samefile(libs))
             return original
         s._load_wrapper.side_effect = load
         s.start(); s.start()

@@ -108,7 +108,7 @@ def main():
                     assert states==dict(STALE='stale_data',PARTIAL='stale_data',MISSING='missing_data'),states
                     status,duplicate=await post(app,'/api/v1/ai/rules/execute',body)
                     assert status==409,duplicate
-                with patch('app.api.ai_rules.parse_rules',return_value=fake), \
+                with patch('app.api.ai_rules.parse_preview_rule',return_value=fake), \
                      patch('app.api.ai_rules.ScreenerRepository',side_effect=lambda:ScreenerRepository(target)), \
                      patch('app.api.ai_rules.ScreenerQuality',side_effect=lambda i:ScreenerQuality(i,NOW)), \
                      patch('app.ai.preview_service.ScreenerQuality',side_effect=lambda i:ScreenerQuality(i,NOW)), \

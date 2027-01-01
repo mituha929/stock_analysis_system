@@ -258,7 +258,7 @@ class EntryTests(TestCase):
              patch("app.ai.preview_service.preview_store",self.store), \
              patch("app.api.ai_rules.ScreenerRepository",self.factory), \
              patch("app.api.ai_rules.OllamaClient",return_value=self.client), \
-             patch("app.api.ai_rules.parse_rules_routed") as parser,patch("app.api.ai_rules.screen") as screen:
+             patch("app.api.ai_rules.parse_preview_rule") as parser,patch("app.api.ai_rules.screen") as screen:
             status,p=asyncio.run(request("POST","/api/v1/ai/rules/preview",dict(text="2454可以買進嗎")))
             self.assertEqual(status,200)
             self.factory.assert_not_called();self.client.chat.assert_not_called()
@@ -276,7 +276,7 @@ class EntryTests(TestCase):
              patch("app.ai.preview_service.preview_store",self.store), \
              patch("app.api.ai_rules.ScreenerRepository",self.factory), \
              patch("app.api.ai_rules.OllamaClient",return_value=self.client), \
-             patch("app.api.ai_rules.parse_rules_routed") as parser,patch("app.api.ai_rules.screen") as screen:
+             patch("app.api.ai_rules.parse_preview_rule") as parser,patch("app.api.ai_rules.screen") as screen:
             status,p=asyncio.run(request("POST","/api/v1/ai/rules/preview",dict(text="2454 是否可以賣出")))
             self.assertEqual(status,200,p)
             self.assertEqual(p["intent"],EXIT_INTENT)
@@ -295,7 +295,7 @@ class EntryTests(TestCase):
              patch("app.ai.preview_service.preview_store",self.store), \
              patch("app.api.ai_rules.ScreenerRepository",self.factory), \
              patch("app.api.ai_rules.OllamaClient",return_value=self.client), \
-             patch("app.api.ai_rules.parse_rules_routed") as parser,patch("app.api.ai_rules.screen") as screen:
+             patch("app.api.ai_rules.parse_preview_rule") as parser,patch("app.api.ai_rules.screen") as screen:
             for word,intent in (("加碼",ADD_INTENT),("減碼",REDUCE_INTENT)):
                 with self.subTest(word=word):
                     status,p=asyncio.run(request("POST","/api/v1/ai/rules/preview",dict(text=f"2454是否可以{word}")))

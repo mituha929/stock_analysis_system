@@ -43,7 +43,7 @@ async function main(){
   assert(!v3js.includes('localStorage.setItem("composite') && !v3js.includes("localStorage.setItem('composite"),'Bearer token must stay in memory only');
   const html=fs.readFileSync('app/static/v3.html','utf8');
   for(const id of [
-    'ai-form','ai-preview','ai-result','ai-execute','ai-confirm-scope','ai-confirm-assumptions',
+    'ai-form','ai-preview','ai-result','ai-execute','ai-confirm-scope','ai-confirm-assumptions','ai-retry-qwen','ai-preview-model',
     'ai-use-prev-day','ai-save-panel','ai-save-name','ai-save-confirm','ai-save-btn','ai-result-fallback',
     'ai-alert-panel','ai-alert-form','ai-alert-confirm-btn','ai-alert-candidates',
     'ai-modify-panel','ai-modify-before','ai-modify-after','ai-modify-diff-list','ai-modify-confirm-btn',
@@ -142,6 +142,7 @@ async function main(){
 
   // Exercise V3.14 save-strategy (preview + post-execution) and 17:30 stale fallback button.
   const v316Calls=[];
+  let geminiFailure=false, qwenMemoryLow=false;
   const v316Elements=new Map(), v316Node=id=>{if(!v316Elements.has(id))v316Elements.set(id,new Element());return v316Elements.get(id);};
   let v316Ready;
   for(const [id,value] of Object.entries({'ai-universe':'markets','ai-source':'candles','ai-interval':'day','ai-bars':'360','ai-limit':'20','ai-timeout':'120','ai-sort':'default','ai-text':'股價高於MA20'}))v316Node(id).value=value;
@@ -153,8 +154,15 @@ async function main(){
     JSON,Date,AbortController,setTimeout,clearTimeout,setInterval(){},
     async fetch(url,options){
       const body=JSON.parse(options.body);v316Calls.push({url,body});
+      if(url.endsWith('/preview')&&body.provider==='gemini'&&geminiFailure)return {ok:false,json:async()=>({
+        detail:{code:'gemini_rate_limited',message:'Gemini 已達用量限制',can_retry_with_qwen:true},
+      })};
+      if(url.endsWith('/preview')&&body.provider==='qwen'&&qwenMemoryLow)return {ok:false,json:async()=>({
+        detail:{code:'qwen_memory_low',message:'記憶體不足'},
+      })};
       if(url.endsWith('/preview'))return {ok:true,json:async()=>({
         ...preview,preview_id:'screen-preview-1',revision:'rev-1',
+        model:body.provider==='qwen'?'qwen3:4b-instruct':'gemini-3.5-flash-lite',
         save_token:{token_id:'save-tok-preview-0001',revision:'a'.repeat(40),expires_at:new Date(Date.now()+600000).toISOString(),source_kind:'preview'},
         settings:body.settings,original_text:body.text,data_policy:{expected_period_end:body.settings.use_previous_trading_day?'2026-10-29':'2026-10-30',day_ready_time:'17:30',note:'測試口徑'},
         unresolved_conditions:[],assumptions:[],warnings:[],status:'draft',expires_at:new Date(Date.now()+600000).toISOString(),
@@ -170,7 +178,29 @@ async function main(){
       return {ok:true,json:async()=>({invalidated:true})};
     }});
   vm.runInContext(code,v316Ctx);v316Ready();
+  assert(v316Node('ai-retry-qwen').disabled);
+  geminiFailure=true;
   await v316Node('ai-form').events.submit({preventDefault(){}});
+  assert(!v316Node('ai-retry-qwen').disabled);
+  assert(v316Node('ai-execute').disabled);
+  assert.equal(v316Calls.filter(c=>c.body.provider==='qwen').length,0,'Gemini error must not auto-load Qwen');
+  qwenMemoryLow=true;
+  await v316Node('ai-retry-qwen').events.click();
+  assert(v316Node('ai-status').textContent.includes('記憶體不足'));
+  assert(v316Node('ai-execute').disabled);
+  qwenMemoryLow=false;
+  await v316Node('ai-retry-qwen').events.click();
+  assert(v316Node('ai-preview-model').textContent.includes('本機 Qwen'));
+  assert(v316Node('ai-execute').disabled,'fallback preview still requires confirmation');
+  assert(v316Node('ai-retry-qwen').disabled);
+  assert(!v316Calls.some(c=>c.url.endsWith('/execute')));
+  geminiFailure=true;
+  await v316Node('ai-form').events.submit({preventDefault(){}});
+  v316Node('ai-form').events.input();
+  assert(v316Node('ai-retry-qwen').disabled,'editing must discard the old fallback request');
+  geminiFailure=false;
+  await v316Node('ai-form').events.submit({preventDefault(){}});
+  assert(v316Node('ai-preview-model').textContent.includes('Gemini'));
   assert(!v316Node('ai-save-panel').classes.has('hidden'),'preview save panel should be visible');
   assert(v316Node('ai-save-btn').disabled,'save button must require explicit confirm checkbox');
   v316Node('ai-save-name').value='AI－站上月線';v316Node('ai-save-name').events.input();
