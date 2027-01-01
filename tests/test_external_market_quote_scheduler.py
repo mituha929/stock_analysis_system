@@ -306,16 +306,43 @@ class ExternalQuoteAPITests(unittest.TestCase):
         repo.assert_not_called()
 
     def test_latest_keeps_unknown_source_time_and_check_separate(self):
-        now=datetime.now(timezone.utc).replace(tzinfo=None)
-        rows=[dict(source="cmoney",symbol="TXF1",session="night",snapshot=dict(quote_at_utc=None,fetched_at_utc=now),
-                   last_check=dict(checked_at_utc=now,status="unchanged",quality={}))]
-        with patch("app.api.external_market_quotes.ExternalMarketQuoteRepository") as repo:
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fromisoformat(NOW.isoformat()).astimezone(tz)
+
+        now = FixedDateTime.now(timezone.utc)
+        fetched = (now - timedelta(minutes=30)).replace(tzinfo=None)
+        checked = now.replace(tzinfo=None)
+        rows=[dict(source="cmoney",symbol="TXF1",session="night",snapshot=dict(quote_at_utc=None,fetched_at_utc=fetched),
+                   last_check=dict(checked_at_utc=checked,status="unchanged",quality={}))]
+        with patch("app.api.external_market_quotes.datetime", FixedDateTime), \
+             patch("app.api.external_market_quotes.ExternalMarketQuoteRepository") as repo:
             repo.return_value.latest.return_value=rows
             status,body=self.get("/api/v1/external-market-quotes/latest")
-        self.assertEqual(status,200)
-        self.assertEqual(body["items"][0]["current_quality"]["freshness"],"unknown_time")
-        self.assertFalse(body["items"][0]["current_quality"]["usable_for_expected_session"])
-        self.assertTrue(body["items"][0]["snapshot"]["fetched_at_utc"].endswith("+00:00"))
+        self.assertEqual(status, 200)
+        item = body["items"][0]
+        self.assertEqual(item["current_quality"]["freshness"], "unknown_time")
+        self.assertFalse(item["current_quality"]["quote_time_known"])
+        self.assertFalse(item["current_quality"]["usable_for_expected_session"])
+        self.assertIsNone(item["snapshot"]["quote_at_utc"])
+        self.assertEqual(item["snapshot"]["fetched_at_utc"], fetched.replace(tzinfo=timezone.utc).isoformat())
+        self.assertEqual(item["last_check"]["checked_at_utc"], now.isoformat())
+
+    def test_latest_keeps_snapshot_when_calendar_is_unverified(self):
+        fetched = NOW.replace(tzinfo=None)
+        rows = [dict(source="cmoney", symbol="TXF1", session="night",
+                     snapshot=dict(quote_at_utc=None, fetched_at_utc=fetched), last_check=None)]
+        sessions = self.app.state.external_market_quote_scheduler.sessions
+        with patch.object(sessions, "plan", side_effect=ValueError("unverified calendar")), \
+             patch("app.api.external_market_quotes.ExternalMarketQuoteRepository") as repo:
+            repo.return_value.latest.return_value = rows
+            status, body = self.get("/api/v1/external-market-quotes/latest")
+        self.assertEqual(status, 200)
+        item = body["items"][0]
+        self.assertEqual(item["current_quality"], {"freshness": "calendar_unverified", "usable_for_expected_session": False})
+        self.assertIsNone(item["snapshot"]["quote_at_utc"])
+        self.assertEqual(item["snapshot"]["fetched_at_utc"], NOW.isoformat())
 
     def test_database_error_sanitized(self):
         with patch("app.api.external_market_quotes.ExternalMarketQuoteRepository",side_effect=RuntimeError("password=secret")):
